@@ -464,8 +464,9 @@ def _llm_calls(
                 emit_metric("ai_llm_error_count", 1, model=name)
                 raise
             finally:
-                if raw is not None:
-                    record_usage(raw, name, rate_prefix, span)
+                # A failed draft might be billed before the first chunk.
+                # Keep that call in the reservation even if the repair succeeds.
+                record_usage(raw, name, rate_prefix, span)
                 emit_metric("ai_llm_latency_ms", (time.perf_counter() - started) * 1000, model=name)
                 span.end()
             try:

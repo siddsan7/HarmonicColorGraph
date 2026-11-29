@@ -38,6 +38,7 @@ from typing import Any
 import httpx
 
 from tests.eval.ai import CORPUS, load_cases
+from tests.eval.ai_diagnostics import evaluation_models
 
 READY_TIMEOUT_S = 120
 REQUEST_TIMEOUT_S = 90
@@ -441,12 +442,7 @@ def run(
         "ran_at": datetime.now(UTC).isoformat(),
         "label": label,
         "mode": "live" if live else "offline",
-        "models": {
-            "intent": os.getenv("HCG_LLM_FAST_MODEL", "claude-haiku-4-5-20251001"),
-            "explanation": os.getenv("HCG_LLM_MODEL", "claude-sonnet-5"),
-        }
-        if live
-        else "none (deterministic fallback)",
+        "models": evaluation_models() if live else "none (deterministic fallback)",
         "max_cost_usd": str(max_cost_usd),
         "cost_usd": str(spent),
         "cold_idle_s": cold_idle_s,
