@@ -216,3 +216,39 @@ the generator twice because the confirmed arguments differed. This extra
 work matters for production database load. The quality run cost $0.7500. The two
 implementation rounds and fresh serial control cost $4.08 in total.
 [Final F76 report](assistant-latency-2026-11-29/f76/parallel-lookup.md).
+
+## Grounded first explanation after suggestions
+
+On recommendations and generation, the explain node emits a cited opening
+from the first visible suggestion before calling the model. For recommendations,
+it uses a measured color change when it supports the requested direction, or
+describes the corpus support. For generation, it names a registered relationship
+from that progression. Each opening passes the same validator as model claims
+and stays first in the final answer, including after provider failure.
+
+The current-branch baseline (`5faa592`) and the corrected version
+(`d568478`) each completed the same 50 warm requests in the same order.
+Both used live models, local SQLite, and the seeded tools. Both sent 30
+suggestion previews. The control ran before the initial change, followed by
+a separate corrected run after review of the first results.
+
+| Client measurement | Control median / p95 | Opening claim median / p95 |
+|---|---:|---:|
+| Suggestions | 1.167 / 1.819 s | 1.200 / 1.762 s |
+| First explanation after suggestions | 2.034 / 6.535 s | 0.008 / 0.012 s |
+| Full answer | 4.305 / 7.614 s | 4.177 / 8.212 s |
+
+First explanation met the 1.5 s median and 3.0 s p95 targets.
+30 of 30 previews showed first text within 100 ms. The first pass had
+two slow responses for the same tension request. The validator flagged
+subjective wording, so the corrected version describes measured tension.
+Raw report labels are `first-explanation-control`, `first-explanation`, and
+`first-explanation-final`. Production timing remains unverified.
+
+Final live F76 passed 40/40 and matched the current branch and main on all ten
+scores. Standard F76 uses a fixture without recommendation transition facts.
+A separate audit with those facts enabled checked all 20 recommendation and
+generation inputs for opening content, stream order, cited candidate evidence,
+and agreement with the final answer. Backend, AI, and frontend gates passed.
+The two implementation rounds and the control cost $4.07 total.
+[Final F76 report](assistant-latency-2026-11-29/f76/first-explanation.md).
