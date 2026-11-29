@@ -124,14 +124,56 @@ def test_hints_leave_repair_headroom(monkeypatch):
         return VALID
 
     workflow = AssistantWorkflow(None, explanation_model=model)
-    workflow._explain(state())
-    hinted_bytes = len(prompts.pop().encode())
-    monkeypatch.setattr(module, "MAIN_MAX_PROMPT_BYTES", hinted_bytes + REPAIR_HEADROOM_BYTES - 1)
+    inputs = {
+        **state(),
+        "raw_user_query": "Explain D♭ G Am",
+        "tool_results": {**TOOLS, "chords": ["D♭", "G", "Am"]},
+    }
+    assert not workflow._explain(inputs)["fallback"]
+    full_prompt = prompts.pop()
+    full_bytes = len(full_prompt.encode("utf-8"))
+    core = full_prompt.splitlines(keepends=True)[0]
+    assert '"D♭"' in core
+    base = "Treat user_query" + full_prompt.split("Treat user_query", 1)[1]
+    core_budget = len((core + base).encode("utf-8")) + REPAIR_HEADROOM_BYTES
+
+    monkeypatch.setattr(module, "MAIN_MAX_PROMPT_BYTES", core_budget - 1)
+    assert not workflow._explain(inputs)["fallback"]
+    assert prompts.pop() == base
+
+    monkeypatch.setattr(module, "MAIN_MAX_PROMPT_BYTES", core_budget)
+    assert not workflow._explain(inputs)["fallback"]
+    assert prompts.pop() == core + base
+
+    monkeypatch.setattr(module, "MAIN_MAX_PROMPT_BYTES", full_bytes + REPAIR_HEADROOM_BYTES)
+    assert not workflow._explain(inputs)["fallback"]
+    assert prompts.pop() == full_prompt
+
+
+@pytest.mark.parametrize("expanded_first_fits", [False, True])
+def test_prompt_limit_keeps_feasible_initial_call_and_repair(monkeypatch, expanded_first_fits):
+    import app.ai.workflow as module
+
+    prompts = []
+    invalid = {"claims": [{"text": "The transition is supported.", "fact_ids": ["invented"]}]}
+
+    def model(prompt):
+        prompts.append(prompt)
+        return invalid if len(prompts) == 1 else VALID
+
+    workflow = AssistantWorkflow(None, explanation_model=model)
     assert not workflow._explain(state())["fallback"]
-    assert "Validation hints" not in prompts.pop()
-    monkeypatch.setattr(module, "MAIN_MAX_PROMPT_BYTES", hinted_bytes + REPAIR_HEADROOM_BYTES)
+    base = "Treat user_query" + prompts[0].split("Treat user_query", 1)[1]
+    prompts.clear()
+
+    max_bytes = len(base.encode("utf-8")) - int(not expanded_first_fits)
+    monkeypatch.setattr(module, "MAIN_MAX_PROMPT_BYTES", max_bytes)
     assert not workflow._explain(state())["fallback"]
-    assert "Validation hints" in prompts.pop()
+    assert len(prompts) == 2
+    assert all(len(prompt.encode("utf-8")) <= max_bytes for prompt in prompts)
+    assert ("Copy chord and figure symbols exactly" in prompts[0]) is expanded_first_fits
+    assert "Use tool_results as evidence" in prompts[1]
+    assert "fact_coverage" in prompts[1]
 
 
 def test_relationship_span_code_has_specific_repair_advice():
@@ -149,10 +191,11 @@ def test_hints_list_citable_facts_and_song_identities_within_extra_budget():
     assert len(hint.encode()) <= MAX_HINT_BYTES + MAX_EXTRA_HINT_BYTES
     no_songs = {key: value for key, value in FACTS.items() if not key.startswith("example:")}
     assert "do not name songs" in explanation_hints(no_songs, TOOLS)
-    # A huge fact pool drops only the optional list, never the symbol hint.
-    many = {**FACTS, **{f"transition:{index}": {} for index in range(2000)}}
-    big = explanation_hints(many, TOOLS)
+    # Spare room in the core budget cannot fund an oversized optional hint.
+    large_fact = "transition:" + "x" * MAX_EXTRA_HINT_BYTES
+    big = explanation_hints({**FACTS, large_fact: {}}, TOOLS)
     assert big.startswith("Validation hints") and "Citable fact_ids" not in big
+    assert "Verified song identities" in big
 
 
 @pytest.mark.parametrize(

@@ -10,7 +10,7 @@ from app.ai.validators import _REGISTRY, _example_identities, _symbols
 from app.theory.relationships_v2 import RULES
 
 MAX_HINT_BYTES = 2048
-# Fact IDs and song identities are useful but optional; they fit in this extra budget.
+# Optional evidence hints have a budget separate from the symbol list.
 MAX_EXTRA_HINT_BYTES = 4096
 # Eight claims can each report seven validator codes; retain repair headroom.
 REPAIR_HEADROOM_BYTES = 4608
@@ -65,13 +65,15 @@ def song_reference_hints(facts: Mapping[str, Any], tool_results: Mapping[str, An
     return prefix + json.dumps(references, ensure_ascii=False, separators=(",", ":"))
 
 
-def explanation_hints(facts: Mapping[str, Any], tool_results: Mapping[str, Any]) -> str:
-    """Return compact optional hints; full evidence remains authoritative.
-
-    Large evidence must not create another unbounded copy in the prompt. Omit
-    hints as a whole when they exceed the cap, rather than imply a partial list
-    is the complete set of permitted symbols.
-    """
+def explanation_hints(
+    facts: Mapping[str, Any],
+    tool_results: Mapping[str, Any],
+    *,
+    max_bytes: int = MAX_HINT_BYTES + MAX_EXTRA_HINT_BYTES,
+) -> str:
+    """Fit complete hints in the available UTF-8 bytes, starting with symbols."""
+    if max_bytes <= 0:
+        return ""
     chords, figures = _symbols(tool_results)
     labels = {
         fact_id.split(":", 2)[1]
@@ -88,8 +90,12 @@ def explanation_hints(facts: Mapping[str, Any], tool_results: Mapping[str, Any])
         + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         + " Symbol availability alone is not claim support; cite facts that support each claim.\n"
     )
-    if len(hint.encode("utf-8")) > MAX_HINT_BYTES:
+    core_bytes = len(hint.encode("utf-8"))
+    if core_bytes > min(MAX_HINT_BYTES, max_bytes):
         return ""
+    extra_bytes_left = min(MAX_EXTRA_HINT_BYTES, max_bytes - core_bytes)
+    if not extra_bytes_left:
+        return hint
     names = {label: _RELATIONSHIP_NAMES[label] for label in sorted(labels)}
     relationship_hint = (
         "Evidenced relationship names by registry ID: "
@@ -104,8 +110,10 @@ def explanation_hints(facts: Mapping[str, Any], tool_results: Mapping[str, Any])
         _citable_fact_ids(facts),
         _song_identities(facts, tool_results),
     ):
-        if len((hint + extra).encode("utf-8")) <= MAX_HINT_BYTES + MAX_EXTRA_HINT_BYTES:
+        extra_bytes = len(extra.encode("utf-8"))
+        if extra_bytes <= extra_bytes_left:
             hint += extra
+            extra_bytes_left -= extra_bytes
     return hint
 
 

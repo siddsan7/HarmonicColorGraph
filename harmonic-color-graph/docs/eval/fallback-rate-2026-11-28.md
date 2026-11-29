@@ -1,10 +1,10 @@
 # Explanation fallback rate — 2026-11-28
 
-Keeping the claims that pass validation, and listing citable facts and song
-identities up front, cut template answers caused by rejected claims from 22.2%
-to 4.8% of answerable requests. The judge found no unsupported claims. The
-validator, benchmark, scorer and thresholds are unchanged. This is development
-evidence on the seeded benchmark, not production traffic.
+The November 29 seeded fixture recorded 3/228 rejected-claim fallbacks (1.3%),
+down from 11/227 (4.8%) in the earlier run and 39/176 (22.2%) on main. The
+median was 1.3% and the worst repeat was 2.6%. All six repeats passed F76, no
+outages occurred, and the judge found 0/67 unsupported claims. Separate model
+samples produced these fixture results.
 
 ## Protocol
 
@@ -55,7 +55,7 @@ answers (the full set's worst-case bound was $17.57, over the $3 cap).
 
 Unsupported claims: 0/65, matching the previous 0/83 for this model pair.
 
-## Targets
+## November 28 targets
 
 | Target | Result | Met |
 |---|---|---|
@@ -79,7 +79,6 @@ percentage points. The after run measures the combined effect of #91 and
 #92.
 
 Cost: before $5.52, after $4.30, judge $0.86 (total $10.68).
-
 
 ## November 29 follow-up
 

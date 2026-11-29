@@ -101,10 +101,10 @@ def test_no_call_fallback_lifecycle(monkeypatch, kwargs, reason):
 
 
 def test_oversized_repair_does_not_count_provider_attempt(monkeypatch):
-    # Keep optional hints constant while making only the appended repair overflow.
-    monkeypatch.setattr(module, "explanation_hints", lambda *_: "")
     _, calls, _, _ = _run(monkeypatch, [VALID])
-    result, calls, events, lifecycle = _run(monkeypatch, [{}, VALID], limit=len(calls[0].encode()))
+    context_json = calls[0].split("Context: ", 1)[1]
+    limit = len(module._explanation_prompt(context_json, compact=True).encode("utf-8"))
+    result, calls, events, lifecycle = _run(monkeypatch, [{}, VALID], limit=limit)
     assert result["fallback"]
     assert len(calls) == 1
     assert lifecycle == [("started", "none"), ("terminal_fallback", "prompt_limit")]
