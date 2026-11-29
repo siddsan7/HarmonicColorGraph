@@ -1,0 +1,124 @@
+"""Speculative lookups must overlap parsing and use the confirmed tool arguments."""
+
+from threading import Event, get_ident
+
+import pytest
+
+from app.ai.tools import ToolError
+from app.ai.workflow import AssistantWorkflow, heuristic_intent
+from tests.eval.fixtures import seeded_tools
+
+RECOMMEND = "Recommend the next chord after C G Am in C major"
+GENERATE = "Generate a four chord progression in C major"
+
+
+@pytest.mark.parametrize(
+    ("query", "tool_name"), [(RECOMMEND, "recommend_next"), (GENERATE, "generate_progression")]
+)
+def test_lookup_overlaps_model_and_reuses_matching_result(query, tool_name, monkeypatch):
+    tools = seeded_tools(transition_facts=True)
+    call_tool = tools.call
+    model_started = Event()
+    lookup_started = Event()
+    model_saw_lookup = []
+    lookup_threads = []
+
+    def model(_prompt):
+        model_started.set()
+        model_saw_lookup.append(lookup_started.wait(timeout=3))
+        return heuristic_intent(query)
+
+    def call(name, args):
+        if name == tool_name:
+            assert model_started.wait(timeout=3)
+            lookup_threads.append(get_ident())
+            lookup_started.set()
+        return call_tool(name, args)
+
+    monkeypatch.setattr(tools, "call", call)
+    workflow = AssistantWorkflow(tools, intent_model=model)
+    state = workflow._initial_state(query)
+    for node in (workflow._intent_parser, workflow._analyze, workflow._router, workflow._retrieve):
+        state.update(node(state))
+
+    assert model_saw_lookup == [True]
+    assert lookup_threads == [get_ident()]
+    assert state["retrieved_candidates"]
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected_args"),
+    [
+        ({"count": 1}, {"limit": 1}),
+        ({"section": "chorus"}, {"section": "chorus"}),
+        ({"intent_axes": {"warmth": 1.0}}, {"intent": {"warmth": 1.0}}),
+    ],
+)
+def test_conflicting_lookup_is_redone_using_confirmed_intent(changes, expected_args, monkeypatch):
+    tools = seeded_tools(transition_facts=True)
+    call_tool = tools.call
+    calls = []
+
+    def call(name, args):
+        if name == "recommend_next":
+            calls.append(args)
+        return call_tool(name, args)
+
+    monkeypatch.setattr(tools, "call", call)
+    parsed = heuristic_intent(RECOMMEND).model_copy(update=changes)
+    answer = AssistantWorkflow(tools, intent_model=lambda _: parsed).run(RECOMMEND)
+    assert len(calls) == 2
+    for key, expected in expected_args.items():
+        assert calls[0][key] != expected
+        assert calls[1][key] == expected
+    assert len(answer.candidates) <= parsed.count
+
+
+def test_discarded_lookup_never_reaches_stream(monkeypatch):
+    tools = seeded_tools(transition_facts=True)
+    call_tool = tools.call
+    calls = []
+
+    def call(name, args):
+        calls.append(name)
+        return call_tool(name, args)
+
+    monkeypatch.setattr(tools, "call", call)
+    parsed = heuristic_intent(RECOMMEND).model_copy(update={"task_type": "explain"})
+    events = list(AssistantWorkflow(tools, intent_model=lambda _: parsed).stream(RECOMMEND))
+    assert calls.count("recommend_next") == 1
+    assert not any(kind == "candidates" for kind, _ in events)
+    final = events[-1][1]["response"]
+    assert final["route"] == "explain"
+    assert "recommend_next" not in final["tool_results"]
+    assert not final["candidates"]
+
+
+def test_failed_speculative_lookup_retries_normally(monkeypatch):
+    tools = seeded_tools(transition_facts=True)
+    call_tool = tools.call
+    attempts = []
+
+    def call(name, args):
+        if name == "recommend_next":
+            attempts.append(args)
+            if len(attempts) == 1:
+                raise ToolError("corpus_unavailable", "temporary failure")
+        return call_tool(name, args)
+
+    monkeypatch.setattr(tools, "call", call)
+    answer = AssistantWorkflow(tools, intent_model=lambda _: heuristic_intent(RECOMMEND)).run(
+        RECOMMEND
+    )
+    assert len(attempts) == 2
+    assert attempts[0] == attempts[1]
+    assert answer.candidates
+    assert "recommend_next:corpus_unavailable" not in answer.errors
+
+
+def test_offline_intent_parser_performs_no_early_lookup(monkeypatch):
+    tools = seeded_tools(transition_facts=True)
+    monkeypatch.setattr(tools, "call", lambda *_: pytest.fail("unexpected speculative lookup"))
+    workflow = AssistantWorkflow(tools)
+    result = workflow._intent_parser(workflow._initial_state(RECOMMEND))
+    assert result["parsed_intent"] == heuristic_intent(RECOMMEND)
