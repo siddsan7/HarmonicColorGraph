@@ -102,8 +102,8 @@ def test_no_call_fallback_lifecycle(monkeypatch, kwargs, reason):
 
 def test_oversized_repair_does_not_count_provider_attempt(monkeypatch):
     _, calls, _, _ = _run(monkeypatch, [VALID])
-    context_json = calls[0].split("Context: ", 1)[1]
-    limit = len(module._explanation_prompt(context_json, compact=True).encode("utf-8"))
+    evidence = "Context: " + calls[0].split("Context: ", 1)[1]
+    limit = len((module.EXPLANATION_INSTRUCTIONS + evidence).encode("utf-8"))
     result, calls, events, lifecycle = _run(monkeypatch, [{}, VALID], limit=limit)
     assert result["fallback"]
     assert len(calls) == 1

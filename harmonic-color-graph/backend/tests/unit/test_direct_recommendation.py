@@ -89,3 +89,13 @@ def test_direct_question_requires_a_complete_chord_sequence(query, axes):
     assert intent == ParsedIntent(
         task_type="recommend", chords=["F", "C", "Dm"], key="F major", intent_axes=axes
     )
+
+
+def test_full_length_recommendation_clarifies_before_building_a_candidate():
+    workflow = AssistantWorkflow(seeded_tools(), parse_direct_recommendations=True)
+    query = "Recommend a darker next chord after " + "C G Am F " * 4 + "in C major."
+    events = list(workflow.stream(query))
+    assert not any(event == "candidates" for event, _ in events)
+    response = events[-1][1]["response"]
+    assert response["route"] == "clarify"
+    assert "15 chords" in response["message"]

@@ -9,6 +9,7 @@ from app.ai.tools import ToolError
 from app.ai.workflow import AssistantWorkflow, heuristic_intent
 from app.recommend.generate import ProgressionGenerator
 from app.services import recommend as recommendation_service
+from tests.eval.ai import RecordingTools
 from tests.eval.fixtures import seeded_tools
 
 RECOMMEND = "Recommend the next chord after C G Am in C major"
@@ -39,14 +40,44 @@ def test_lookup_overlaps_model_and_reuses_matching_result(query, tool_name, monk
         return call_tool(name, args)
 
     monkeypatch.setattr(tools, "call", call)
-    workflow = AssistantWorkflow(tools, intent_model=model)
+    recorded = RecordingTools(tools)
+    workflow = AssistantWorkflow(recorded, intent_model=model)
     state = workflow._initial_state(query)
     for node in (workflow._intent_parser, workflow._analyze, workflow._router, workflow._retrieve):
         state.update(node(state))
 
     assert model_saw_lookup == [True]
     assert lookup_threads == [get_ident()]
+    assert recorded.called.count(tool_name) == 1
     assert state["retrieved_candidates"]
+
+
+@pytest.mark.parametrize(
+    ("query", "tool_name"), [(RECOMMEND, "recommend_next"), (GENERATE, "generate_progression")]
+)
+def test_matching_lookup_is_redone_if_corpus_changes(query, tool_name, monkeypatch):
+    speculative = seeded_tools(transition_facts=True)
+    confirmed = seeded_tools()
+    store = confirmed.services.recommendations.predictor.store
+
+    @contextmanager
+    def lookup_scope():
+        yield speculative
+        monkeypatch.setattr(store, "active_version", lambda: "new-snapshot")
+
+    recorded = RecordingTools(confirmed)
+    workflow = AssistantWorkflow(
+        recorded, intent_model=lambda _: heuristic_intent(query), lookup_scope=lookup_scope
+    )
+    events = list(workflow.stream(query))
+    result = events[-1][1]["response"]["tool_results"][tool_name]
+
+    assert recorded.called.count(tool_name) == 1
+    if tool_name == "recommend_next":
+        assert result["meta"]["corpus_version"] == "new-snapshot"
+        assert all(kind != "candidates" for kind, _ in events)
+    else:
+        assert result["corpus_version"] == "new-snapshot"
 
 
 @pytest.mark.parametrize(

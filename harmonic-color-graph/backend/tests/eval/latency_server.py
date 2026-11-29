@@ -104,7 +104,11 @@ def build_app(db_path: Path, timings_path: Path):
                 seeded_tools(transition_facts=True), meter=meter
             )
             calls = self.record.setdefault("model_calls", [])
-            for attr, stage in (("intent_model", "intent"), ("explanation_model", "explanation")):
+            for attr, stage in (
+                ("intent_model", "intent"),
+                ("explanation_model", "explanation"),
+                ("explanation_repair_model", "explanation"),
+            ):
                 model = getattr(workflow, attr, None)
                 if model is not None:
                     setattr(workflow, attr, _TimedModel(model, stage, calls))

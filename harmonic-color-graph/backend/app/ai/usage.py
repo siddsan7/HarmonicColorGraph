@@ -51,26 +51,39 @@ def configured_rates(model: str, prefix: str) -> tuple[Decimal, Decimal]:
     return rates
 
 
+def fast_explanation_enabled(fast_name: str) -> bool:
+    return (
+        fast_name == "claude-haiku-5-5"
+        and os.getenv("HCG_LLM_FAST_EXPLANATION", "").strip().lower() == "true"
+    )
+
+
+def _call_cost_bound(
+    prompt_bytes: int, output_tokens: int, rates: tuple[Decimal, Decimal]
+) -> Decimal:
+    input_rate, output_rate = rates
+    # Use the highest cache-write rate the meter recognizes. Missing usage
+    # is billed per call and can occur alongside metered calls in one request.
+    input_cost = (prompt_bytes + PROTOCOL_OVERHEAD_TOKENS) * input_rate * CACHE_WRITE_1H_MULTIPLIER
+    metered = (input_cost + output_tokens * output_rate) / 1_000_000
+    return max(metered, MISSING_USAGE_CHARGE_USD)
+
+
 def request_cost_bound() -> Decimal:
-    """Conservative maximum for the bounded one-fast, two-main call workflow."""
+    """Conservative cost of one intent call, one draft, and at most one repair."""
     if not os.getenv("ANTHROPIC_API_KEY"):
         return Decimal("0")
     fast_name = os.getenv("HCG_LLM_FAST_MODEL", "claude-haiku-4-5-20251001")
     main_name = os.getenv("HCG_LLM_MODEL", "claude-sonnet-5")
-    fast_in, fast_out = configured_rates(fast_name, "HCG_LLM_FAST")
-    main_in, main_out = configured_rates(main_name, "HCG_LLM")
-    tokens = (
-        (FAST_MAX_PROMPT_BYTES + PROTOCOL_OVERHEAD_TOKENS) * fast_in
-        + FAST_MAX_OUTPUT_TOKENS * fast_out
-        + MAIN_MAX_CALLS
-        * (
-            (MAIN_MAX_PROMPT_BYTES + PROTOCOL_OVERHEAD_TOKENS) * main_in
-            + MAIN_MAX_OUTPUT_TOKENS * main_out
-        )
+    fast_rates = configured_rates(fast_name, "HCG_LLM_FAST")
+    main_rates = configured_rates(main_name, "HCG_LLM")
+    draft_rates = fast_rates if fast_explanation_enabled(fast_name) else main_rates
+    intent_cost = _call_cost_bound(FAST_MAX_PROMPT_BYTES, FAST_MAX_OUTPUT_TOKENS, fast_rates)
+    draft_cost = _call_cost_bound(MAIN_MAX_PROMPT_BYTES, MAIN_MAX_OUTPUT_TOKENS, draft_rates)
+    repair_cost = _call_cost_bound(MAIN_MAX_PROMPT_BYTES, MAIN_MAX_OUTPUT_TOKENS, main_rates)
+    return (intent_cost + draft_cost + (MAIN_MAX_CALLS - 1) * repair_cost).quantize(
+        Decimal("0.00000001"), rounding=ROUND_UP
     )
-    metered = (tokens / 1_000_000).quantize(Decimal("0.00000001"), rounding=ROUND_UP)
-    missing_usage = MISSING_USAGE_CHARGE_USD * (1 + MAIN_MAX_CALLS)
-    return max(metered, missing_usage)
 
 
 @dataclass
