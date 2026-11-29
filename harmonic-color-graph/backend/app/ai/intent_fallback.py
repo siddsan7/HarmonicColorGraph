@@ -24,6 +24,12 @@ _UNCERTAIN = re.compile(
     r"\b(?:not|no|never|neither|nor|without|avoid|or|unless|whether)\b|\b\w+n['’]t\b"
 )
 _GENERATE_VERB = r"\b(?:generate|create|make|write|compose)\s+(?:me\s+)?(?:a\s+|the\s+)?"
+# "less X" or a reducing verb directly before X ("release the tension")
+# asks for the opposite pole of X.
+_OPPOSITE_PREFIX = re.compile(
+    r"\b(?:less|(?:reduc|releas|eas|resolv|lessen|lower|reliev|soften|decreas|diminish)"
+    r"(?:e|es|ed|ing)?)\s+(?:(?:the|some|that|this|all|any)\s+)?$"
+)
 
 
 def explicit_next_chord_command(query: str) -> bool:
@@ -55,7 +61,7 @@ def explicit_axes(query: str) -> dict[str, float]:
             for pattern, sign in directions:
                 for match in re.finditer(rf"\b(?:{pattern})\b", clause):
                     prefix = clause[: match.start()]
-                    direction = -sign if re.search(r"\bless\s+$", prefix) else sign
+                    direction = -sign if _OPPOSITE_PREFIX.search(prefix) else sign
                     strength = 0.7
                     if re.search(
                         r"\b(?:slightly|a little(?: bit)?|a bit)\s+(?:(?:more|less)\s+)?$", prefix
