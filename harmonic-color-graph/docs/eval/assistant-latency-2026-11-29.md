@@ -143,3 +143,76 @@ paid by the first assistant request on any instance, including one kept warm
 by other API routes. Not measured here and still possible in production:
 `NullPool` opens a new Supabase connection per session (preflight and stream
 each use one), and the audit write before the `final` event.
+
+## Back-to-back prompt caching comparison
+
+PR 91 (`7dac236`) ran first, followed by prompt caching (`9d4a4d8`).
+Both used the same 50 warm inputs in the same order, one extra warm-up,
+live Haiku 5.5 and Sonnet 5.5, local SQLite and seeded tools.
+All 100 measured requests returned HTTP 200 and a final event.
+
+| Client measurement | Samples per run | PR 91 median / p95 | Caching median / p95 |
+|---|---:|---:|---:|
+| Suggestions | 30 | 1.43 / 3.38 s | 1.12 / 2.59 s |
+| Explanation text after suggestions | 30 | 1.58 / 5.99 s | 1.91 / 6.62 s |
+| Full answer | 50 | 4.46 / 8.36 s | 4.34 / 8.48 s |
+
+Caching improved suggestion time at both percentiles. Neither version met
+any of the five targets in this pair. The earlier cached suggestions p95
+of 1.73 s did not repeat. Explanation text arrived later relative to
+suggestions with caching. The full-answer p95 differed by 0.12 s.
+One fixed-order comparison cannot isolate the effect of caching on model latency.
+
+The meter recorded $0.9723 for PR 91 and $0.8680 for caching, including
+warm-ups. All 50 measured intent requests recorded cache reads, as did 47
+of 48 requests that used the explanation model. The explanation model ran
+53 times on PR 91 and 50 times with caching. Six responses used fallback on
+PR 91 and three with caching. Both runs recorded application diagnostics on
+33 responses. These timing runs did not score the F76 quality benchmark.
+Raw local reports are labeled `paired-pr91` and `paired-cache`.
+
+## Parallel suggestion lookup
+
+The assistant starts a read-only lookup for likely recommendation and generation
+requests while the intent model runs. The confirmed route and tool arguments
+control which results can enter validation and ranking. A changed ranking
+preference or count can reuse the unranked recommendation features. A changed
+retrieval context or corpus version requires fresh recommendation inputs on
+reranking. The production API gives the speculative read its own short-lived
+database session.
+
+The first implementation reused only exact matches. Suggestions took
+1.160 / 2.147 s (median / p95) across 30 previews. F76 passed all 40 cases,
+but all 12 recommendation cases called the tool twice. This led to reuse of
+the unranked inputs across those calls.
+
+The final comparison ran the parallel version (`49e9d61`) first and its
+serial prompt-caching baseline (`9d4a4d8`) immediately afterward. Each used
+the same ordered set of 50 warm requests, local SQLite, seeded tools and
+live models. Both completed 50/50, returned 30 suggestion previews and used
+3 fallbacks. Local report labels are `parallel-rerank` and `serial-rerank-control`.
+
+| Measurement | Samples per version | Serial median / p95 | Parallel median / p95 |
+|---|---:|---:|---:|
+| Suggestions | 30 | 1.081 / 3.035 s | 1.095 / 2.340 s |
+| First explanation after suggestions | 30 | 2.576 / 6.648 s | 2.054 / 5.208 s |
+| Full answer | 50 | 4.789 / 7.819 s | 4.249 / 6.298 s |
+| Retrieval node after confirmed intent, on requests with previews | 30 | 111 / 1,113 ms | 5 / 123 ms |
+| Intent model call, on requests with previews | 30 | 870 / 1,866 ms | 984 / 2,233 ms |
+
+Suggestion p95 improved by 695 ms. The median rose by 14 ms. Twelve parallel
+requests showed suggestions within one second, compared with seven serially.
+Both versions showed 26 of 30 previews within two seconds. On the parallel
+branch the intent call alone exceeded two seconds at p95. None of the five
+client targets passed. The explanation code was identical on both branches,
+and live model times varied. This comparison does not establish a production
+latency improvement. The latency runs cost $0.8493 (parallel) and $0.8690 (serial).
+
+Final live F76 passed all 40 cases and matched every score on main. The model
+matched the requested harmonic intent on 83.3% of the 12 intent cases, as on
+main. Across 24 ranking passes in this run, 11 reused existing candidate
+features and 13 prepared features. Five of eight generation cases still ran
+the generator twice because the confirmed arguments differed. This extra
+work matters for production database load. The quality run cost $0.7500. The two
+implementation rounds and fresh serial control cost $4.08 in total.
+[Final F76 report](assistant-latency-2026-11-29/f76/parallel-lookup.md).
