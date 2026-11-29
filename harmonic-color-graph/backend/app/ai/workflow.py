@@ -53,6 +53,7 @@ from app.ai.usage import (
 from app.ai.validators import ClaimValidationError, validate_claims
 from app.core import telemetry
 from app.core.metrics import emit_metric
+from app.recommend.generate import GenerationLookup
 from app.services.recommend import RecommendationLookup
 
 StructuredCall = Callable[[str], Any]
@@ -792,17 +793,17 @@ class AssistantWorkflow:
         with ThreadPoolExecutor(max_workers=1) as executor:
             parsed = executor.submit(copy_context().run, self._parse_intent, state)
             name, args = lookup
-            prepared = RecommendationLookup() if name == "recommend_next" else None
+            prepared = RecommendationLookup() if name == "recommend_next" else GenerationLookup()
             try:
                 scope = self.lookup_scope() if self.lookup_scope else nullcontext(self.tools)
-                with scope as tools, prepared.activate() if prepared else nullcontext():
+                with scope as tools, prepared.activate():
                     result = tools.call(name, args).model_dump(mode="json")
             except ToolError:
                 return parsed.result()
             return {
                 **parsed.result(),
                 "suggestion_lookup": (name, args, result),
-                "recommendation_lookup": prepared,
+                "candidate_lookup": prepared,
             }
 
     def _parse_intent(self, state: AssistantState) -> dict[str, Any]:
@@ -949,7 +950,9 @@ class AssistantWorkflow:
                     result = lookup[2]
                 else:
                     prepared = (
-                        state.get("recommendation_lookup") if name == "recommend_next" else None
+                        state.get("candidate_lookup")
+                        if lookup is not None and name == lookup[0]
+                        else None
                     )
                     with prepared.activate() if prepared else nullcontext():
                         result = self.tools.call(name, args).model_dump(mode="json")

@@ -7,6 +7,7 @@ import pytest
 
 from app.ai.tools import ToolError
 from app.ai.workflow import AssistantWorkflow, heuristic_intent
+from app.recommend.generate import ProgressionGenerator
 from app.services import recommend as recommendation_service
 from tests.eval.fixtures import seeded_tools
 
@@ -179,3 +180,28 @@ def test_model_can_rerank_speculative_features_without_extracting_them_twice(mon
     assert extractions == [1]
     assert len(events[-1][1]["response"]["candidates"]) == 1
     assert events[-1][1]["parsed_intent"]["intent_axes"] == parsed.intent_axes
+
+
+def test_confirmed_generation_count_reuses_search_without_changing_previews(monkeypatch):
+    parsed = heuristic_intent(GENERATE).model_copy(update={"count": 1})
+
+    class SerialWorkflow(AssistantWorkflow):
+        _intent_parser = AssistantWorkflow._parse_intent
+
+    baseline = SerialWorkflow(seeded_tools(transition_facts=True), intent_model=lambda _: parsed)
+    expected = list(baseline.stream(GENERATE))
+    searched = []
+    search = ProgressionGenerator._search
+
+    def count_search(self, request, *args):
+        searched.append(request.k)
+        return search(self, request, *args)
+
+    monkeypatch.setattr(ProgressionGenerator, "_search", count_search)
+    workflow = AssistantWorkflow(seeded_tools(transition_facts=True), intent_model=lambda _: parsed)
+    actual = list(workflow.stream(GENERATE))
+    assert searched == [3]
+    assert next(p for event, p in actual if event == "candidates") == next(
+        p for event, p in expected if event == "candidates"
+    )
+    assert actual[-1][1]["response"]["candidates"] == expected[-1][1]["response"]["candidates"]
