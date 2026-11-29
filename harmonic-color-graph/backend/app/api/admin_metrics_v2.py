@@ -16,6 +16,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.ai.fallback import CAUSES, CLARIFY, OUTAGE, REJECTED, fallback_cause
 from app.ai.logs import ai_query_logs
 from app.api.jobs_v2 import _admin
 from app.core.config import AppSettings
@@ -24,6 +25,11 @@ from app.db.session import get_session
 
 router = APIRouter(prefix="/v2/admin", tags=["admin-v2"])
 _MAX_SAMPLES = 50_000
+
+
+# Daily ceiling for template answers caused by rejected claims (target p50 <= 5%).
+REJECTED_FALLBACK_ALERT_RATE = 0.08
+_OUTAGE_CATEGORIES = {"timeout", "workflow_failed"}
 
 
 def _percentile(values: list[float], percent: int) -> float | None:
@@ -66,6 +72,38 @@ def _redis_snapshot(url: str | None) -> dict:
         finally:
             client.close()
     return snapshot
+
+
+def _fallback_window(session: Session, cutoff: datetime) -> tuple[Counter[str], int]:
+    causes: Counter[str] = Counter()
+    answerable = 0
+    final = ai_query_logs.c.final
+    json_type = (
+        func.jsonb_typeof if session.get_bind().dialect.name == "postgresql" else func.json_type
+    )
+    stmt = (
+        select(
+            json_type(final) == "object",
+            final["route"].as_string(),
+            final["fallback"],
+            final["errors"],
+            ai_query_logs.c.error_category,
+        )
+        .where(ai_query_logs.c.created_at >= cutoff)
+        .execution_options(yield_per=1_000)
+    )
+    with session.execute(stmt) as rows:
+        for completed, route, fallback, errors, error_category in rows:
+            if completed:
+                cause = fallback_cause(route, bool(fallback), errors or [])
+                answerable += cause != CLARIFY
+                if cause:
+                    causes[cause] += 1
+            elif error_category in _OUTAGE_CATEGORIES:
+                # The workflow raised before a final answer; the user saw an error.
+                answerable += 1
+                causes[OUTAGE] += 1
+    return causes, answerable
 
 
 def _snapshot(session: Session, settings: AppSettings, now: datetime) -> dict:
@@ -129,7 +167,15 @@ def _snapshot(session: Session, settings: AppSettings, now: datetime) -> dict:
     )
     tools: Counter[str] = Counter()
     fallback_count = completed = 0
-    for model, model_usage, tool_names, final, cost_usd, incoming, outgoing in ai_rows:
+    for (
+        model,
+        model_usage,
+        tool_names,
+        final,
+        cost_usd,
+        incoming,
+        outgoing,
+    ) in ai_rows:
         amount = Decimal(str(cost_usd or 0))
         usage = model_usage or {}
         if not usage and model:
@@ -152,6 +198,14 @@ def _snapshot(session: Session, settings: AppSettings, now: datetime) -> dict:
         if isinstance(final, dict):
             completed += 1
             fallback_count += bool(final.get("fallback"))
+    causes, answerable = _fallback_window(session, cutoff)
+    rejected_rate = causes[REJECTED] / answerable if answerable else None
+    outage_rate = causes[OUTAGE] / answerable if answerable else None
+    alerts = []
+    if causes[OUTAGE]:
+        alerts.append("ai_outage_fallback")
+    if rejected_rate is not None and rejected_rate > REJECTED_FALLBACK_ALERT_RATE:
+        alerts.append("ai_rejected_fallback_rate_high")
 
     redis = _redis_snapshot(settings.redis_url)
     return {
@@ -183,6 +237,12 @@ def _snapshot(session: Session, settings: AppSettings, now: datetime) -> dict:
             "tokens_in": int(ai_totals[2]),
             "tokens_out": int(ai_totals[3]),
             "fallback_rate": round(fallback_count / completed, 4) if completed else None,
+            "fallback_by_cause": {cause: causes[cause] for cause in CAUSES},
+            "rejected_fallback_rate": round(rejected_rate, 4)
+            if rejected_rate is not None
+            else None,
+            "outage_fallback_rate": round(outage_rate, 4) if outage_rate is not None else None,
+            "alerts": alerts,
             "models": [
                 {"model": name, **{**row, "cost_usd": round(float(row["cost_usd"]), 6)}}
                 for name, row in sorted(models.items())

@@ -22,6 +22,7 @@ from pydantic import Field, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.ai.fallback import OUTAGE, fallback_cause
 from app.ai.logs import AIQueryStore
 from app.ai.state import AssistantResponse, CandidatePreview
 from app.ai.tools import HarmonicTools
@@ -29,6 +30,7 @@ from app.ai.usage import UsageMeter, request_cost_bound
 from app.ai.workflow import AssistantWorkflow
 from app.core import telemetry
 from app.core.config import get_settings
+from app.core.metrics import emit_metric
 from app.db.session import _default_session_factory
 from app.schemas.harmony import StrictModel
 
@@ -183,10 +185,15 @@ class AIQueryRuntime:
                         )
                         session.commit()
                         logged = True
+                        cause = fallback_cause(response.route, response.fallback, response.errors)
+                        _record_fallback(cause, response.route)
                         logger.info(
                             json.dumps(
                                 {
                                     "event": "ai_query",
+                                    "fallback": response.fallback,
+                                    "fallback_cause": cause,
+                                    "error_codes": response.errors,
                                     "trace_id": telemetry.current_trace_id(),
                                     "query_id": str(query_id),
                                     "route": response.route,
@@ -214,6 +221,7 @@ class AIQueryRuntime:
             except Exception as exc:
                 session.rollback()
                 category = "timeout" if isinstance(exc, TimeoutError) else "workflow_failed"
+                _record_fallback(OUTAGE, "unknown")
                 try:
                     store.finish(
                         query_id=query_id,
@@ -232,6 +240,9 @@ class AIQueryRuntime:
                             "trace_id": telemetry.current_trace_id(),
                             "query_id": str(query_id),
                             "error_category": category,
+                            "error_codes": [category],
+                            "fallback": True,
+                            "fallback_cause": OUTAGE,
                         },
                         sort_keys=True,
                     )
@@ -259,6 +270,16 @@ class AIQueryRuntime:
                         session.commit()
                     except SQLAlchemyError:
                         session.rollback()
+
+
+def _record_fallback(cause: str | None, route: str) -> None:
+    """Count every template answer by cause; warn on outages so they can page."""
+    if cause is None:
+        return
+    emit_metric("ai_fallback_cause_count", 1, route=route, kind=cause)
+    if cause == OUTAGE:
+        # Outage fallbacks have a 0% target; a WARNING line is the alert hook.
+        logger.warning(json.dumps({"event": "ai_outage_fallback", "route": route}))
 
 
 def get_ai_runtime() -> AIQueryRuntime:

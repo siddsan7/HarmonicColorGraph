@@ -295,6 +295,7 @@ def run(
         uncertain_cost = False
         diagnostics = RequestDiagnostics()
         tools = None
+        response = None
         try:
             with _tool_scope(fixture=fixture) as delegate:
                 tools = RecordingTools(delegate)
@@ -342,6 +343,12 @@ def run(
                 )
         except Exception as exc:
             row = {"error": type(exc).__name__}
+            if response is not None:
+                row.update(
+                    actual_route=response.route,
+                    fallback=response.fallback,
+                    error_codes=response.errors,
+                )
             timing = diagnostics.finish()
             uncertain_cost = live
         actual_cost = meter.cost_usd - before

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy import select
 
 from app.ai.logs import AIQueryStore, ai_query_logs, rate_limits
+from app.api.admin_metrics_v2 import _fallback_window
 from app.db.session import create_session_factory
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
@@ -48,3 +49,33 @@ def test_postgres_ai_rate_counter_and_log_cost():
             session.rollback()
             session.execute(rate_limits.delete().where(rate_limits.c.key == key))
             session.commit()
+
+
+def test_postgres_fallback_window_extracts_json_and_counts_terminal_failures():
+    factory = create_session_factory(TEST_DATABASE_URL)
+    cutoff = datetime.now(UTC) + timedelta(days=1)
+    with factory() as session:
+        store = AIQueryStore(session)
+        for final, error_category in (
+            (
+                {
+                    "route": "explain",
+                    "fallback": True,
+                    "errors": ["explanation_validation_failed:x"],
+                },
+                None,
+            ),
+            ({"route": "clarify", "fallback": True}, None),
+            (None, "timeout"),
+        ):
+            store.write(
+                query_id=uuid4(),
+                created_at=cutoff,
+                ip_hash="test",
+                user_query="test query",
+                final=final,
+                error_category=error_category,
+            )
+        causes, answerable = _fallback_window(session, cutoff)
+        assert causes == {"clarify": 1, "outage": 1, "rejected": 1}
+        assert answerable == 2
