@@ -1,5 +1,7 @@
 """F71 routing, structured output, provenance, retries, and fallback."""
 
+import pytest
+
 from app.ai.state import AssistantResponse, ParsedIntent
 from app.ai.workflow import AssistantWorkflow, heuristic_intent
 from tests.unit.test_mcp_server import _tools
@@ -758,26 +760,42 @@ def test_new_models_avoid_rejected_options(monkeypatch):
     assert "temperature" not in fast
     assert fast["thinking"] == {"type": "disabled"}
     assert "temperature" not in main and "thinking" not in main
-    assert main["betas"] == ["server-side-fallback-2026-07-01"]
-    assert main["model_kwargs"] == {"fallbacks": [{"model": "claude-sonnet-5"}]}
+    # No server-side fallback: top-level usage would omit a billed declined attempt.
+    assert "betas" not in main and "model_kwargs" not in main
     assert methods == ["function_calling", "json_schema"]
 
 
-def test_fast_model_without_forced_tools_uses_json_schema(monkeypatch):
-    _, methods = _captured_model_kwargs(monkeypatch, "claude-sonnet-5-5", "claude-sonnet-5-5")
+@pytest.mark.parametrize(
+    "fast", ["claude-sonnet-5-5", "claude-sonnet-5", "claude-opus-5", "claude-fable-5"]
+)
+def test_fast_models_that_think_by_default_use_json_schema(monkeypatch, fast):
+    _, methods = _captured_model_kwargs(monkeypatch, fast, "claude-sonnet-5")
     assert methods == ["json_schema", "json_schema"]
 
 
-def test_effort_override_is_validated(monkeypatch):
-    import pytest
+def test_haiku_5_keeps_thinking_on_at_efforts_that_cannot_disable_it(monkeypatch):
+    from app.ai.workflow import _model_options, _structured_method
 
+    for effort, thinking_off in (("high", True), ("xhigh", False), ("max", False)):
+        monkeypatch.setenv("HCG_LLM_FAST_EFFORT", effort)
+        options = _model_options("claude-haiku-5-5", "HCG_LLM_FAST", deterministic=True)
+        assert ("thinking" in options) is thinking_off
+        assert options["output_config"] == {"effort": effort}
+        expected = "function_calling" if thinking_off else "json_schema"
+        assert _structured_method("claude-haiku-5-5", options) == expected
+
+
+def test_invalid_effort_is_ignored_not_raised_per_request(monkeypatch, caplog):
     from app.ai.workflow import _model_options
 
     monkeypatch.setenv("HCG_LLM_EFFORT", "LOW")
     assert _model_options("claude-sonnet-5-5", "HCG_LLM")["output_config"] == {"effort": "low"}
     monkeypatch.setenv("HCG_LLM_EFFORT", "fastest")
-    with pytest.raises(ValueError, match="HCG_LLM_EFFORT"):
-        _model_options("claude-sonnet-5-5", "HCG_LLM")
+    with caplog.at_level("WARNING"):
+        options = _model_options("claude-sonnet-5-5", "HCG_LLM")
+    assert "output_config" not in options
+    assert "Ignoring invalid HCG_LLM_EFFORT" in caplog.text
+    assert "fastest" not in caplog.text
 
 
 def test_new_model_request_payloads_build_offline(monkeypatch):
@@ -787,6 +805,7 @@ def test_new_model_request_payloads_build_offline(monkeypatch):
     from app.ai.workflow import _model_options
 
     monkeypatch.delenv("HCG_LLM_EFFORT", raising=False)
+    monkeypatch.delenv("HCG_LLM_FAST_EFFORT", raising=False)
     haiku = ChatAnthropic(
         model="claude-haiku-5-5",
         max_tokens=512,
@@ -803,6 +822,5 @@ def test_new_model_request_payloads_build_offline(monkeypatch):
         **_model_options("claude-sonnet-5-5", "HCG_LLM"),
     )
     payload = sonnet._get_request_payload("prompt")
-    assert payload["fallbacks"] == [{"model": "claude-sonnet-5"}]
-    assert payload["betas"] == ["server-side-fallback-2026-07-01"]
+    assert "fallbacks" not in payload and "betas" not in payload
     assert payload.get("temperature") in (None, 1)
