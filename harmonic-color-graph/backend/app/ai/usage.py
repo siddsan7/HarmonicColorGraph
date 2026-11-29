@@ -30,6 +30,12 @@ FAST_MAX_OUTPUT_TOKENS = 512
 MAIN_MAX_OUTPUT_TOKENS = 1024
 MAIN_MAX_CALLS = 2
 MISSING_USAGE_CHARGE_USD = Decimal("0.25")
+# Prompt-cache multipliers on the input rate. Writes cost 1.25x (5-minute TTL)
+# or 2x (1-hour TTL). Reads cost 0.1x on most models and less on Sonnet 5.5
+# (0.05x); 0.1x keeps the budget meter at or above the real charge.
+CACHE_WRITE_5M_MULTIPLIER = Decimal("1.25")
+CACHE_WRITE_1H_MULTIPLIER = Decimal("2")
+CACHE_READ_MULTIPLIER = Decimal("0.1")
 
 
 def configured_rates(model: str, prefix: str) -> tuple[Decimal, Decimal]:
@@ -45,26 +51,39 @@ def configured_rates(model: str, prefix: str) -> tuple[Decimal, Decimal]:
     return rates
 
 
+def fast_explanation_enabled(fast_name: str) -> bool:
+    return (
+        fast_name == "claude-haiku-5-5"
+        and os.getenv("HCG_LLM_FAST_EXPLANATION", "").strip().lower() == "true"
+    )
+
+
+def _call_cost_bound(
+    prompt_bytes: int, output_tokens: int, rates: tuple[Decimal, Decimal]
+) -> Decimal:
+    input_rate, output_rate = rates
+    # Use the highest cache-write rate the meter recognizes. Missing usage
+    # is billed per call and can occur alongside metered calls in one request.
+    input_cost = (prompt_bytes + PROTOCOL_OVERHEAD_TOKENS) * input_rate * CACHE_WRITE_1H_MULTIPLIER
+    metered = (input_cost + output_tokens * output_rate) / 1_000_000
+    return max(metered, MISSING_USAGE_CHARGE_USD)
+
+
 def request_cost_bound() -> Decimal:
-    """Conservative maximum for the bounded one-fast, two-main call workflow."""
+    """Conservative cost of one intent call, one draft, and at most one repair."""
     if not os.getenv("ANTHROPIC_API_KEY"):
         return Decimal("0")
     fast_name = os.getenv("HCG_LLM_FAST_MODEL", "claude-haiku-4-5-20251001")
     main_name = os.getenv("HCG_LLM_MODEL", "claude-sonnet-5")
-    fast_in, fast_out = configured_rates(fast_name, "HCG_LLM_FAST")
-    main_in, main_out = configured_rates(main_name, "HCG_LLM")
-    tokens = (
-        (FAST_MAX_PROMPT_BYTES + PROTOCOL_OVERHEAD_TOKENS) * fast_in
-        + FAST_MAX_OUTPUT_TOKENS * fast_out
-        + MAIN_MAX_CALLS
-        * (
-            (MAIN_MAX_PROMPT_BYTES + PROTOCOL_OVERHEAD_TOKENS) * main_in
-            + MAIN_MAX_OUTPUT_TOKENS * main_out
-        )
+    fast_rates = configured_rates(fast_name, "HCG_LLM_FAST")
+    main_rates = configured_rates(main_name, "HCG_LLM")
+    draft_rates = fast_rates if fast_explanation_enabled(fast_name) else main_rates
+    intent_cost = _call_cost_bound(FAST_MAX_PROMPT_BYTES, FAST_MAX_OUTPUT_TOKENS, fast_rates)
+    draft_cost = _call_cost_bound(MAIN_MAX_PROMPT_BYTES, MAIN_MAX_OUTPUT_TOKENS, draft_rates)
+    repair_cost = _call_cost_bound(MAIN_MAX_PROMPT_BYTES, MAIN_MAX_OUTPUT_TOKENS, main_rates)
+    return (intent_cost + draft_cost + (MAIN_MAX_CALLS - 1) * repair_cost).quantize(
+        Decimal("0.00000001"), rounding=ROUND_UP
     )
-    metered = (tokens / 1_000_000).quantize(Decimal("0.00000001"), rounding=ROUND_UP)
-    missing_usage = MISSING_USAGE_CHARGE_USD * (1 + MAIN_MAX_CALLS)
-    return max(metered, missing_usage)
 
 
 @dataclass
@@ -73,6 +92,8 @@ class ModelTotals:
     tokens_in: int = 0
     tokens_out: int = 0
     cost_usd: Decimal = Decimal("0")
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
 
 
 @dataclass
@@ -82,6 +103,8 @@ class UsageMeter:
     cost_usd: Decimal = Decimal("0")
     model: str | None = None
     unknown_usage_calls: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
     by_model: dict[str, ModelTotals] = field(default_factory=dict)
 
     def record(
@@ -116,16 +139,29 @@ class UsageMeter:
             return
         incoming = usage["input_tokens"]
         outgoing = usage["output_tokens"]
+        # LangChain's input_tokens already include cache reads and writes.
+        cache_read, write_5m, write_1h = _cache_tokens(usage, incoming)
+        cache_write = write_5m + write_1h
         self.tokens_in += incoming
         self.tokens_out += outgoing
+        self.cache_read_tokens += cache_read
+        self.cache_write_tokens += cache_write
         totals.tokens_in += incoming
         totals.tokens_out += outgoing
+        totals.cache_read_tokens += cache_read
+        totals.cache_write_tokens += cache_write
         # An operator-selected model without explicit rates is charged at a
         # conservative ceiling until its actual contract rate is configured.
         rates = MODEL_RATES.get(model, (Decimal("10"), Decimal("50")))
         if input_rate is None or output_rate is None:
             input_rate, output_rate = rates
-        amount = (incoming * input_rate + outgoing * output_rate) / 1_000_000
+        weighted_in = (
+            (incoming - cache_read - cache_write)
+            + cache_read * CACHE_READ_MULTIPLIER
+            + write_5m * CACHE_WRITE_5M_MULTIPLIER
+            + write_1h * CACHE_WRITE_1H_MULTIPLIER
+        )
+        amount = (weighted_in * input_rate + outgoing * output_rate) / 1_000_000
         self.cost_usd += amount
         totals.cost_usd += amount
 
@@ -135,13 +171,38 @@ class UsageMeter:
             "tokens_in": self.tokens_in,
             "tokens_out": self.tokens_out,
             "cost_usd": self.cost_usd,
-            "model_usage": {
-                name: {
-                    "calls": totals.calls,
-                    "tokens_in": totals.tokens_in,
-                    "tokens_out": totals.tokens_out,
-                    "cost_usd": str(totals.cost_usd),
-                }
-                for name, totals in self.by_model.items()
-            },
+            "model_usage": {name: _totals_log(totals) for name, totals in self.by_model.items()},
         }
+
+
+def _totals_log(totals: ModelTotals) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "calls": totals.calls,
+        "tokens_in": totals.tokens_in,
+        "tokens_out": totals.tokens_out,
+        "cost_usd": str(totals.cost_usd),
+    }
+    # Only present once prompt caching was used, so older audit rows keep their shape.
+    if totals.cache_read_tokens or totals.cache_write_tokens:
+        entry["cache_read_tokens"] = totals.cache_read_tokens
+        entry["cache_write_tokens"] = totals.cache_write_tokens
+    return entry
+
+
+def _cache_tokens(usage: Mapping[str, Any], incoming: int) -> tuple[int, int, int]:
+    """Cache reads, 5-minute writes and 1-hour writes from LangChain usage, bounded by input.
+
+    LangChain zeroes `cache_creation` when it reports the per-TTL breakdown, so
+    the two forms are never both counted.
+    """
+    details = usage.get("input_token_details")
+    if not isinstance(details, Mapping):
+        return 0, 0, 0
+
+    def count(*keys: str) -> int:
+        return sum(value for key in keys if type(value := details.get(key)) is int and value > 0)
+
+    read = min(count("cache_read"), incoming)
+    write_1h = min(count("ephemeral_1h_input_tokens"), incoming - read)
+    write_5m = min(count("cache_creation", "ephemeral_5m_input_tokens"), incoming - read - write_1h)
+    return read, write_5m, write_1h

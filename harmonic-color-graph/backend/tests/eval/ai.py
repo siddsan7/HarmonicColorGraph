@@ -84,6 +84,9 @@ class RecordingTools:
         self.called: list[str] = []
         self.timings: list[dict[str, Any]] = []
 
+    def active_corpus_version(self) -> str | None:
+        return self.delegate.active_corpus_version()
+
     def call(self, name: str, arguments: dict[str, Any]) -> Any:
         self.called.append(name)
         started = time.perf_counter()

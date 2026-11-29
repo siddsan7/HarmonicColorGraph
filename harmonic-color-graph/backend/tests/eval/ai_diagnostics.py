@@ -15,9 +15,18 @@ from pathlib import Path
 from statistics import median
 from typing import Any
 
+from app.ai.usage import fast_explanation_enabled
 from app.recommend.scorer import WEIGHTS_FILE
 from tests.eval.model_call_diagnostics import model_call_summary
 from tests.eval.tail_acceptance import completion_tail_acceptance
+
+
+def evaluation_models() -> dict[str, str]:
+    intent = os.getenv("HCG_LLM_FAST_MODEL", "claude-haiku-4-5-20251001")
+    main = os.getenv("HCG_LLM_MODEL", "claude-sonnet-5")
+    if fast_explanation_enabled(intent):
+        return {"intent": intent, "explanation": intent, "explanation_repair": main}
+    return {"intent": intent, "explanation": main}
 
 
 class RequestDiagnostics:
@@ -31,12 +40,26 @@ class RequestDiagnostics:
         self.first_result_ms: float | None = None
 
     def attach(self, workflow: Any) -> None:
-        for attr, stage in (("intent_model", "intent"), ("explanation_model", "explanation")):
+        for attr, stage in (
+            ("intent_model", "intent"),
+            ("explanation_model", "explanation"),
+            ("explanation_repair_model", "explanation"),
+        ):
             model = getattr(workflow, attr, None)
             if model is not None:
                 setattr(workflow, attr, self._model(model, stage))
 
     def _model(self, model, stage):
+        def record(prompt, started, outcome):
+            self.model_calls.append(
+                {
+                    "stage": stage,
+                    "latency_ms": (time.perf_counter() - started) * 1000,
+                    "prompt_bytes": len(prompt.encode("utf-8")),
+                    "outcome": outcome,
+                }
+            )
+
         def call(prompt):
             started = time.perf_counter()
             outcome = "error"
@@ -45,15 +68,21 @@ class RequestDiagnostics:
                 outcome = "returned"
                 return result
             finally:
-                self.model_calls.append(
-                    {
-                        "stage": stage,
-                        "latency_ms": (time.perf_counter() - started) * 1000,
-                        "prompt_bytes": len(prompt.encode("utf-8")),
-                        "outcome": outcome,
-                    }
-                )
+                record(prompt, started, outcome)
 
+        inner_stream = getattr(model, "stream", None)
+        if inner_stream is not None:
+            # Keep the claim-streaming path that production uses.
+            def stream(prompt):
+                started = time.perf_counter()
+                outcome = "error"
+                try:
+                    yield from inner_stream(prompt)
+                    outcome = "returned"
+                finally:
+                    record(prompt, started, outcome)
+
+            call.stream = stream
         return call
 
     def event(self, event: str, payload: dict[str, Any]) -> None:
@@ -186,12 +215,7 @@ def reproducibility(cases: list[dict[str, Any]], *, live: bool, fixture: bool) -
             json.dumps(cases, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest(),
         "weights_sha256": hashlib.sha256(WEIGHTS_FILE.read_bytes()).hexdigest(),
-        "models": {
-            "intent": os.getenv("HCG_LLM_FAST_MODEL", "claude-haiku-4-5-20251001"),
-            "explanation": os.getenv("HCG_LLM_MODEL", "claude-sonnet-5"),
-        }
-        if live
-        else {},
+        "models": evaluation_models() if live else {},
         "corpus_version": "ai-eval-v1" if fixture else "unverified",
         "timing_boundary": "in-process workflow including tool scope; excludes HTTP/SSE transport",
         "first_useful_boundary": (

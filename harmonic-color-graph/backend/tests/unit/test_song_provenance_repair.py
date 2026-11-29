@@ -60,8 +60,8 @@ def test_full_rule_diagnostics_and_near_limit_identity_map_fit_repair_headroom()
     detail = ",".join(codes)
     advice = repair_advice(codes, facts=facts)
     repair = (
-        f"\nRepair attempt 1: {detail}. Return one short claim. "
-        "Use only listed facts, symbols, and registered theory labels. " + advice
+        f"\nRepair attempt 1: {detail}. Return one short claim about an observed musical feature. "
+        "Cite an eligible exact fact ID. " + advice
     )
     assert len(repair.encode()) <= REPAIR_HEADROOM_BYTES
 

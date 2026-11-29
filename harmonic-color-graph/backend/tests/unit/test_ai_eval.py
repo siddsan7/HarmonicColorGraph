@@ -103,10 +103,13 @@ def test_provider_failure_reserves_request_bound(monkeypatch):
         "tests.eval.ai.AssistantWorkflow.from_environment",
         lambda tools, meter: FailingWorkflow(),
     )
-    report = run(cases=load_cases()[:2], live=True, max_cost_usd=Decimal("1"))
+    from app.ai.usage import request_cost_bound
+
+    bound = request_cost_bound()
+    report = run(cases=load_cases()[:2], live=True, max_cost_usd=bound)
     assert report["cases_completed"] == 1
     assert report["unknown_cost_cases"] == ["recommend-01"]
-    assert Decimal(report["cost_usd"]) >= Decimal("0.75")
+    assert Decimal(report["cost_usd"]) == bound
     assert report["metered_cost_usd"] == "0"
 
 

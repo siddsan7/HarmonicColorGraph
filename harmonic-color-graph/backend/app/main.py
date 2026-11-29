@@ -6,6 +6,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.ai.workflow import preload_model_client
 from app.api import phase1_router
 from app.api.admin_metrics_v2 import router as admin_metrics_v2_router
 from app.api.ai_v2 import router as ai_v2_router
@@ -26,6 +27,7 @@ from app.db.session import get_session
 
 configure_telemetry()
 settings = get_settings()
+preload_model_client()
 
 app = FastAPI(
     title="Harmonic Color Graph API",

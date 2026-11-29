@@ -10,6 +10,7 @@ import logging
 import os
 import time
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -24,7 +25,7 @@ from sqlalchemy.orm import Session
 
 from app.ai.fallback import OUTAGE, fallback_cause
 from app.ai.logs import AIQueryStore
-from app.ai.state import AssistantResponse, CandidatePreview
+from app.ai.state import AssistantResponse, CandidatePreview, Claim
 from app.ai.tools import HarmonicTools
 from app.ai.usage import UsageMeter, request_cost_bound
 from app.ai.workflow import AssistantWorkflow
@@ -90,7 +91,16 @@ def _ip_hash(ip: str) -> str:
 
 
 def _default_workflow(session: Session, meter: UsageMeter) -> AssistantWorkflow:
-    return AssistantWorkflow.from_environment(HarmonicTools.from_session(session), meter=meter)
+    @contextmanager
+    def lookup_scope() -> Iterator[HarmonicTools]:
+        # Release the speculative read transaction before waiting for the model.
+        # A failed read must also leave the request and audit session usable.
+        with Session(bind=session.get_bind()) as lookup_session:
+            yield HarmonicTools.from_session(lookup_session)
+
+    return AssistantWorkflow.from_environment(
+        HarmonicTools.from_session(session), meter=meter, lookup_scope=lookup_scope
+    )
 
 
 @dataclass
@@ -168,6 +178,14 @@ class AIQueryRuntime:
                         raise RuntimeError("Assistant model cost exceeded its reserved bound")
                     if kind == "candidates":
                         payload = CandidatePreview.model_validate(payload).model_dump(mode="json")
+                    if kind == "claim":
+                        index = payload["index"]
+                        claim = Claim.model_validate(
+                            {k: v for k, v in payload.items() if k != "index"}
+                        )
+                        if type(index) is not int or index < 0:
+                            raise ValueError("Claim index must be a non-negative integer")
+                        payload = {"index": index, **claim.model_dump(mode="json")}
                     if kind == "final":
                         response = AssistantResponse.model_validate(payload["response"])
                         usage = self._accounted_usage(
