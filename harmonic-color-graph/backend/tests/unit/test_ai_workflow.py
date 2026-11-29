@@ -1,5 +1,7 @@
 """F71 routing, structured output, provenance, retries, and fallback."""
 
+import pytest
+
 from app.ai.state import AssistantResponse, ParsedIntent
 from app.ai.workflow import AssistantWorkflow, heuristic_intent
 from tests.unit.test_mcp_server import _tools
@@ -26,6 +28,32 @@ ROUTING_QUERIES = [
     ("Compare Dm G C vs C F G", "compare"),
     ("Compare C F G C vs Am F C G", "compare"),
 ]
+
+
+def test_explanation_context_removes_only_json_whitespace():
+    import json
+
+    prompts = []
+
+    def explain(prompt):
+        prompts.append(prompt)
+        return {"claims": [{"text": "Tool evidence is available.", "fact_ids": ["fact:1"]}]}
+
+    profile = {"summary": {"brightness": 0.5}, "evidence": ["preserve spaces in strings"]}
+    result = AssistantWorkflow(None, explanation_model=explain)._explain(
+        {
+            "raw_user_query": "Recommend a next chord",
+            "route": "recommend",
+            "fact_pool": {"fact:1": {}},
+            "tool_results": {"color_profile:0": profile},
+        }
+    )
+    assert not result["fallback"]
+    context = prompts[0].split("Context: ", 1)[1]
+    parsed = json.loads(context)
+    assert parsed["tool_results"]["color_profile:0"] == profile
+    assert context == json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+    assert len(context.encode()) < len(json.dumps(parsed, ensure_ascii=False).encode())
 
 
 def test_explanation_prompt_does_not_duplicate_candidate_color_profiles():
@@ -614,3 +642,185 @@ def test_modulating_similarity_and_generation_use_opening_context():
     assert calls[0][1]["key"] is None
     assert calls[1][1]["start"] == "C"
     assert calls[1][1]["key"] == "C major"
+
+
+def test_candidates_arrive_before_explanation_and_contain_only_validated_tool_data(monkeypatch):
+    calls = []
+
+    def explain(_prompt):
+        calls.append("explain")
+        raise ValueError("Simulated explanation failure")
+
+    workflow = AssistantWorkflow(_tools(), explanation_model=explain)
+    from app.ai.state import AssistantCandidate
+
+    candidate = AssistantCandidate(
+        chords=["C", "G"],
+        source_tool="recommend_next",
+        fact_ids=["fact:1"],
+        explanation="Do not stream this prose",
+    )
+
+    def updates(_state):
+        yield {
+            "rank": {
+                "route": "recommend",
+                "validated_candidates": [candidate],
+                "fact_pool": {"fact:1": {"tool": "recommend_next"}},
+            }
+        }
+        calls.append("explain")
+        yield {
+            "final": {
+                "parsed_intent": ParsedIntent(task_type="recommend"),
+                "response": AssistantResponse(
+                    route="recommend",
+                    message="Done",
+                    candidates=[candidate],
+                    facts={"fact:1": {"tool": "recommend_next"}},
+                ),
+            }
+        }
+
+    monkeypatch.setattr(workflow, "_graph_updates", updates)
+    stream = workflow.stream("Recommend the next chord after C G Am in C major")
+    preview = None
+    for kind, payload in stream:
+        if kind == "candidates":
+            preview = payload
+            assert calls == []
+            assert preview["schema_version"] == 1
+            assert 1 <= len(preview["candidates"]) <= 20
+            assert all(
+                set(item) == {"chords", "source_tool", "fact_ids"} for item in preview["candidates"]
+            )
+        if kind == "final":
+            assert calls
+            assert preview is not None
+            assert (
+                preview["candidates"][0]["chords"] == payload["response"]["candidates"][0]["chords"]
+            )
+            assert set(preview["fact_ids"]) <= set(payload["response"]["facts"])
+
+
+def test_preview_schema_rejects_unknown_facts_and_oversized_candidates():
+    import pytest
+    from pydantic import ValidationError
+
+    from app.ai.state import CandidatePreview
+
+    item = {"chords": ["C"], "source_tool": "recommend_next", "fact_ids": ["fact:1"]}
+    with pytest.raises(ValidationError):
+        CandidatePreview(candidates=[item], fact_ids=["fact:2"])
+    with pytest.raises(ValidationError):
+        CandidatePreview(candidates=[item] * 21, fact_ids=["fact:1"])
+
+
+def _captured_model_kwargs(monkeypatch, fast: str, main: str) -> tuple[list[dict], list[str]]:
+    import langchain_anthropic
+
+    from app.ai.workflow import _llm_calls
+
+    created: list[dict] = []
+    methods: list[str] = []
+
+    class Model:
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+
+        def with_structured_output(self, schema, *, include_raw, method):
+            methods.append(method)
+            return self
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "unit-test-placeholder")
+    monkeypatch.setenv("HCG_LLM_FAST_MODEL", fast)
+    monkeypatch.setenv("HCG_LLM_MODEL", main)
+    monkeypatch.delenv("HCG_LLM_EFFORT", raising=False)
+    monkeypatch.delenv("HCG_LLM_FAST_EFFORT", raising=False)
+    monkeypatch.setattr(langchain_anthropic, "ChatAnthropic", Model)
+    _llm_calls()
+    return created, methods
+
+
+def test_current_models_keep_original_request_options(monkeypatch):
+    created, methods = _captured_model_kwargs(
+        monkeypatch, "claude-haiku-4-5-20251001", "claude-sonnet-5"
+    )
+    fast, main = created
+    assert fast["temperature"] == 0
+    assert "thinking" not in fast and "betas" not in fast
+    assert "temperature" not in main and "betas" not in main
+    assert methods == ["function_calling", "json_schema"]
+
+
+def test_new_models_avoid_rejected_options(monkeypatch):
+    created, methods = _captured_model_kwargs(monkeypatch, "claude-haiku-5-5", "claude-sonnet-5-5")
+    fast, main = created
+    # Haiku 5.5 rejects non-default temperature; thinking off keeps forced tools valid.
+    assert "temperature" not in fast
+    assert fast["thinking"] == {"type": "disabled"}
+    assert "temperature" not in main and "thinking" not in main
+    # No server-side fallback: top-level usage would omit a billed declined attempt.
+    assert "betas" not in main and "model_kwargs" not in main
+    assert methods == ["function_calling", "json_schema"]
+
+
+@pytest.mark.parametrize(
+    "fast", ["claude-sonnet-5-5", "claude-sonnet-5", "claude-opus-5", "claude-fable-5"]
+)
+def test_fast_models_that_think_by_default_use_json_schema(monkeypatch, fast):
+    _, methods = _captured_model_kwargs(monkeypatch, fast, "claude-sonnet-5")
+    assert methods == ["json_schema", "json_schema"]
+
+
+def test_haiku_5_keeps_thinking_on_at_efforts_that_cannot_disable_it(monkeypatch):
+    from app.ai.workflow import _model_options, _structured_method
+
+    for effort, thinking_off in (("high", True), ("xhigh", False), ("max", False)):
+        monkeypatch.setenv("HCG_LLM_FAST_EFFORT", effort)
+        options = _model_options("claude-haiku-5-5", "HCG_LLM_FAST", deterministic=True)
+        assert ("thinking" in options) is thinking_off
+        assert options["output_config"] == {"effort": effort}
+        expected = "function_calling" if thinking_off else "json_schema"
+        assert _structured_method("claude-haiku-5-5", options) == expected
+
+
+def test_invalid_effort_is_ignored_not_raised_per_request(monkeypatch, caplog):
+    from app.ai.workflow import _model_options
+
+    monkeypatch.setenv("HCG_LLM_EFFORT", "LOW")
+    assert _model_options("claude-sonnet-5-5", "HCG_LLM")["output_config"] == {"effort": "low"}
+    monkeypatch.setenv("HCG_LLM_EFFORT", "fastest")
+    with caplog.at_level("WARNING"):
+        options = _model_options("claude-sonnet-5-5", "HCG_LLM")
+    assert "output_config" not in options
+    assert "Ignoring invalid HCG_LLM_EFFORT" in caplog.text
+    assert "fastest" not in caplog.text
+
+
+def test_new_model_request_payloads_build_offline(monkeypatch):
+    """Real LangChain builds valid-looking payloads; no network request is sent."""
+    from langchain_anthropic import ChatAnthropic
+
+    from app.ai.workflow import _model_options
+
+    monkeypatch.delenv("HCG_LLM_EFFORT", raising=False)
+    monkeypatch.delenv("HCG_LLM_FAST_EFFORT", raising=False)
+    haiku = ChatAnthropic(
+        model="claude-haiku-5-5",
+        max_tokens=512,
+        api_key="unit-test-placeholder",
+        **_model_options("claude-haiku-5-5", "HCG_LLM_FAST", deterministic=True),
+    )
+    payload = haiku._get_request_payload("prompt")
+    assert payload.get("temperature") in (None, 1)
+    assert payload["thinking"] == {"type": "disabled"}
+    sonnet = ChatAnthropic(
+        model="claude-sonnet-5-5",
+        max_tokens=1024,
+        api_key="unit-test-placeholder",
+        **_model_options("claude-sonnet-5-5", "HCG_LLM"),
+    )
+    payload = sonnet._get_request_payload("prompt")
+    assert "fallbacks" not in payload and "betas" not in payload
+    assert payload.get("temperature") in (None, 1)
