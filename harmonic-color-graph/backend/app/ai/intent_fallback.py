@@ -1,14 +1,16 @@
-"""Conservative explicit directions for the model-unavailable parser.
+"""Parse direct recommendations and recover explicit axes after model failure.
 
-This grammar is a recovery aid, not a substitute for language understanding.
-Negated or alternative clauses are omitted, rather than converted into an
-opposite preference. Conflicting directions omit that axis. Magnitudes are
-product defaults, not measured perceptual strengths.
+Direct parsing requires the whole request to match a supported form. Recovery
+finds explicit directions in prose and skips negated or alternative clauses.
+Strengths are product defaults.
 """
 
 from __future__ import annotations
 
 import re
+
+from app.ai.state import ParsedIntent
+from app.ai.text import extract_chords
 
 _DIRECTIONS = {
     "darker_brighter": ((r"dark(?:er)?", -1), (r"bright(?:er)?", 1)),
@@ -19,6 +21,22 @@ _DIRECTIONS = {
     "smooth": ((r"smooth|smoother", 1),),
     "dreamy": ((r"dreamy|dreamier|dreamlike", 1),),
 }
+_DIRECT_DIRECTIONS = {
+    pattern: (axis, float(sign))
+    for axis, directions in _DIRECTIONS.items()
+    for pattern, sign in directions
+}
+_DIRECTION = rf"(?P<direction>{'|'.join(_DIRECT_DIRECTIONS)})"
+_PROGRESSION = r"(?P<progression>[^.!?\r\n]+?) (?i:in) (?P<tonic>[A-G][#b]?) (?i:major)"
+_DIRECT_RECOMMENDATIONS = tuple(
+    re.compile(pattern + r"[.!?]?", re.ASCII)
+    for pattern in (
+        rf"(?i:(?:recommend|suggest) a (?:more )?{_DIRECTION} next chord (?:after|for)) "
+        rf"{_PROGRESSION}",
+        rf"(?i:what comes next after) {_PROGRESSION} (?i:if I want more {_DIRECTION})",
+        rf"(?i:what next chord after) {_PROGRESSION} (?i:would feel more {_DIRECTION})",
+    )
+)
 _CLAUSES = re.compile(r"[.!?;,\n]|\b(?:but|however)\b")
 _UNCERTAIN = re.compile(
     r"\b(?:not|no|never|neither|nor|without|avoid|or|unless|whether)\b|\b\w+n['’]t\b"
@@ -75,3 +93,66 @@ def explicit_axes(query: str) -> dict[str, float]:
         for axis, choices in values.items()
         if all(value > 0 for value in choices) or all(value < 0 for value in choices)
     }
+
+
+def literal_recommendation(query: str) -> ParsedIntent | None:
+    """Recognize a complete major-key request and its color direction."""
+    query = query.strip()
+    match = next(
+        (match for rule in _DIRECT_RECOMMENDATIONS if (match := rule.fullmatch(query))), None
+    )
+    if match is None:
+        return None
+    # Match the entire literal sequence. Extra text, unsupported symbols and
+    # truncated lists require model interpretation.
+    progression = match["progression"]
+    chords = extract_chords(progression)
+    if chords != progression.split() or not 2 <= len(chords) <= 16:
+        return None
+    descriptor = match["direction"].lower()
+    axis, strength = next(
+        value for pattern, value in _DIRECT_DIRECTIONS.items() if re.fullmatch(pattern, descriptor)
+    )
+    return ParsedIntent(
+        task_type="recommend",
+        chords=chords,
+        key=f"{match['tonic']} major",
+        intent_axes={axis: strength},
+    )
+
+
+def direct_recommendation(query: str) -> ParsedIntent | None:
+    intent = literal_recommendation(query)
+    # The model assigns different strengths to these directions.
+    if intent and (
+        intent.intent_axes.get("darker_brighter") == 1
+        or intent.intent_axes.get("common_surprising") == 1
+    ):
+        return None
+    return intent
+
+
+_DIRECT_COMPARE = re.compile(
+    r"(?i:compare) (?P<first>[^.!?\r\n]+?) (?i:vs\.?|versus) "
+    r"(?P<second>[^.!?\r\n]+?) (?i:in) (?P<tonic>[A-G][#b]?) "
+    r"(?P<mode>(?i:major|minor))[.!?]?",
+    re.ASCII,
+)
+
+
+def direct_comparison(query: str) -> ParsedIntent | None:
+    """Recognize a plain comparison with two literal sequences and an explicit key."""
+    match = _DIRECT_COMPARE.fullmatch(query.strip())
+    if match is None:
+        return None
+    variants = [extract_chords(match[name]) for name in ("first", "second")]
+    if any(
+        chords != match[name].split() or not 2 <= len(chords) <= 16
+        for name, chords in zip(("first", "second"), variants, strict=True)
+    ):
+        return None
+    return ParsedIntent(
+        task_type="compare",
+        key=f"{match['tonic']} {match['mode'].lower()}",
+        variants=variants,
+    )

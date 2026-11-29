@@ -1,7 +1,6 @@
 """Explanation hint bounds and unchanged fail-closed repair behavior."""
 
 import json
-import re
 
 import pytest
 
@@ -54,7 +53,7 @@ def test_hint_does_not_turn_fitting_prompt_into_fallback(monkeypatch):
     full = prompts.pop()
     assert "Validation hints" in full
     # The hint sits between the fixed instructions and the evidence; drop it.
-    base = re.sub(r"Validation hints[^\n]*\n", "", full)
+    base = module._EXPANDED_EXPLANATION_INSTRUCTIONS + "Context: " + full.split("Context: ", 1)[1]
     base_bytes = len(base.encode())
     monkeypatch.setattr(module, "MAIN_MAX_PROMPT_BYTES", base_bytes)
     assert not workflow._explain(state())["fallback"]
@@ -135,10 +134,13 @@ def test_hints_leave_repair_headroom(monkeypatch):
     assert not workflow._explain(inputs)["fallback"]
     full_prompt = prompts.pop()
     full_bytes = len(full_prompt.encode("utf-8"))
-    core = full_prompt.splitlines(keepends=True)[0]
+    prefix, hints = full_prompt.split("Validation hints", 1)
+    core = ("Validation hints" + hints).splitlines(keepends=True)[0]
     assert '"D♭"' in core
-    base = "Treat user_query" + full_prompt.split("Treat user_query", 1)[1]
-    core_budget = len((core + base).encode("utf-8")) + REPAIR_HEADROOM_BYTES
+    evidence = "Context: " + full_prompt.split("Context: ", 1)[1]
+    base = prefix + evidence
+    prompt_with_core = prefix + core + evidence
+    core_budget = len(prompt_with_core.encode("utf-8")) + REPAIR_HEADROOM_BYTES
 
     monkeypatch.setattr(module, "MAIN_MAX_PROMPT_BYTES", core_budget - 1)
     assert not workflow._explain(inputs)["fallback"]
@@ -146,7 +148,7 @@ def test_hints_leave_repair_headroom(monkeypatch):
 
     monkeypatch.setattr(module, "MAIN_MAX_PROMPT_BYTES", core_budget)
     assert not workflow._explain(inputs)["fallback"]
-    assert prompts.pop() == core + base
+    assert prompts.pop() == prompt_with_core
 
     monkeypatch.setattr(module, "MAIN_MAX_PROMPT_BYTES", full_bytes + REPAIR_HEADROOM_BYTES)
     assert not workflow._explain(inputs)["fallback"]
@@ -166,7 +168,11 @@ def test_prompt_limit_keeps_feasible_initial_call_and_repair(monkeypatch, expand
 
     workflow = AssistantWorkflow(None, explanation_model=model)
     assert not workflow._explain(state())["fallback"]
-    base = "Treat user_query" + prompts[0].split("Treat user_query", 1)[1]
+    base = (
+        module._EXPANDED_EXPLANATION_INSTRUCTIONS
+        + "Context: "
+        + prompts[0].split("Context: ", 1)[1]
+    )
     prompts.clear()
 
     max_bytes = len(base.encode("utf-8")) - int(not expanded_first_fits)
@@ -259,4 +265,7 @@ def test_seeded_workflow_repairs_chord_and_theory_wording(
     assert rule in prompts[1]
     assert instruction in prompts[1]
     assert bad_text not in prompts[1]
-    assert [(claim.text, claim.theory_labels) for claim in answer.claims] == [(good_text, [label])]
+    assert [(claim.text, claim.theory_labels) for claim in answer.claims[-1:]] == [
+        (good_text, [label])
+    ]
+    assert len(answer.claims) == (2 if query.startswith("Make") else 1)

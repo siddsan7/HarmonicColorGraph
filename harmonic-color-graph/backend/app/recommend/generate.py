@@ -5,6 +5,9 @@ from __future__ import annotations
 import math
 import re
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 
@@ -32,6 +35,35 @@ class _State:
     sources: tuple[frozenset[str], ...]
     score: float
     parts: tuple[dict[str, float], ...]
+
+
+@dataclass(frozen=True)
+class _LookupKey:
+    corpus_version: str
+    request: str
+    store: type
+    context_lift: bool
+    mixing_k: float
+    max_order: int | None
+
+
+@dataclass
+class GenerationLookup:
+    """Reusable terminal states for one assistant query."""
+
+    _key: _LookupKey | None = None
+    _states: tuple[_State, ...] = ()
+
+    @contextmanager
+    def activate(self) -> Iterator[None]:
+        token = _ACTIVE_LOOKUP.set(self)
+        try:
+            yield
+        finally:
+            _ACTIVE_LOOKUP.reset(token)
+
+
+_ACTIVE_LOOKUP: ContextVar[GenerationLookup | None] = ContextVar("generation_lookup", default=None)
 
 
 def _target_curve(request: GenerateRequest) -> list[float]:
@@ -128,7 +160,6 @@ class ProgressionGenerator:
         if version is None:
             raise LookupError("No corpus version is active")
         _, mode, key = parse_key(request.key)
-        prefix = "M" if mode == "major" else "m"
         required = {i: _required(value, key) for i, value in request.required_chords.items()}
         for index, value in ((0, request.start), (request.length - 1, request.end)):
             if value is not None:
@@ -156,6 +187,113 @@ class ProgressionGenerator:
                 latency_ms=round((time.perf_counter() - started) * 1000, 2),
                 warnings=[f"No retained corpus context for genre {genre}."],
             )
+        lookup = _ACTIVE_LOOKUP.get()
+        if lookup is None:
+            terminal = self._search(request, mode, key, genre, required)
+        else:
+            predictor = self.service.predictor
+            lookup_key = _LookupKey(
+                version,
+                request.model_dump_json(exclude={"k"}),
+                type(predictor.store),
+                predictor.context_lift,
+                predictor.mixing_k,
+                predictor.max_order_cap,
+            )
+            if lookup._key != lookup_key:
+                lookup._states = self._search(request, mode, key, genre, required)
+                lookup._key = lookup_key
+            terminal = lookup._states
+
+        selected: list[_State] = []
+        # Use the confirmed k for the same shortlist and diversity selection
+        # as a standalone request. Larger shortlists can yield different paths.
+        remaining = list(terminal[: max(BEAM_WIDTH, request.k * BEAM_WIDTH)])
+        while remaining and len(selected) < request.k:
+            eligible = [
+                state
+                for state in remaining
+                if all(_edit_distance(state.tokens, picked.tokens) >= 2 for picked in selected)
+            ]
+            if not eligible:
+                break
+            winner = max(
+                eligible,
+                key=lambda state: (
+                    state.score
+                    + 0.5
+                    * min(
+                        (_edit_distance(state.tokens, picked.tokens) for picked in selected),
+                        default=0,
+                    ),
+                    state.tokens,
+                ),
+            )
+            selected.append(winner)
+            remaining.remove(winner)
+
+        paths = []
+        for state in selected:
+            chords = [_symbol_chord(symbol) for symbol in state.symbols]
+            romans = [romanize_chord(item, key, chord_index=i) for i, item in enumerate(chords)]
+            voicings = voice_lead(chords)
+            facts = analyze_relationships(romans)
+            steps = []
+            for index, (token, item, voicing, parts) in enumerate(
+                zip(state.tokens, chords, voicings, state.parts, strict=True)
+            ):
+                arc = state.colors[index]
+                leaders = sorted(parts.items(), key=lambda part: (-abs(part[1]), part[0]))[:2]
+                contributions = ", ".join(f"{name} {value:+.2f}" for name, value in leaders)
+                sources = sorted(state.sources[index])
+                source_label = "corpus estimate" if "ngram" in sources else "theory option"
+                steps.append(
+                    GeneratedStep(
+                        token=token,
+                        chord=item.raw_symbol,
+                        sources=sources,
+                        pitch_classes=list(item.pitch_classes),
+                        voicing=voicing,
+                        color=arc,
+                        score_breakdown=parts,
+                        explanation=(
+                            f"{item.raw_symbol} ({source_label}): "
+                            f"main score contributions are {contributions}."
+                        ),
+                    )
+                )
+            paths.append(
+                GeneratedPath(
+                    tokens=list(state.tokens),
+                    chords=[item.raw_symbol for item in chords],
+                    steps=steps,
+                    facts=facts,
+                    score=state.score,
+                )
+            )
+        warnings = []
+        if len(paths) < request.k:
+            warnings.append(
+                f"Only {len(paths)} distinct paths satisfy the constraints (requested {request.k})."
+            )
+        return GenerateResponse(
+            key=key,
+            genre=genre,
+            paths=paths,
+            corpus_version=version,
+            latency_ms=round((time.perf_counter() - started) * 1000, 2),
+            warnings=warnings,
+        )
+
+    def _search(
+        self,
+        request: GenerateRequest,
+        mode: str,
+        key: str,
+        genre: str | None,
+        required: dict[int, tuple[str, str]],
+    ) -> tuple[_State, ...]:
+        prefix = "M" if mode == "major" else "m"
         curve = _target_curve(request)
 
         def chord(token: str):
@@ -242,87 +380,9 @@ class ProgressionGenerator:
                         )
                     )
             next_beam.sort(key=lambda state: (-state.score, state.tokens))
-            # The search itself stays width 32. Keep more terminal states for
-            # MMR so near-identical high-scoring paths do not crowd out k.
-            final_pool = max(BEAM_WIDTH, request.k * BEAM_WIDTH)
-            beam = next_beam[: final_pool if index == request.length - 1 else BEAM_WIDTH]
+            if index == request.length - 1:
+                return tuple(next_beam)
+            beam = next_beam[:BEAM_WIDTH]
             if not beam:
                 break
-
-        selected: list[_State] = []
-        remaining = [state for state in beam if len(state.tokens) == request.length]
-        while remaining and len(selected) < request.k:
-            eligible = [
-                state
-                for state in remaining
-                if all(_edit_distance(state.tokens, picked.tokens) >= 2 for picked in selected)
-            ]
-            if not eligible:
-                break
-            winner = max(
-                eligible,
-                key=lambda state: (
-                    state.score
-                    + 0.5
-                    * min(
-                        (_edit_distance(state.tokens, picked.tokens) for picked in selected),
-                        default=0,
-                    ),
-                    state.tokens,
-                ),
-            )
-            selected.append(winner)
-            remaining.remove(winner)
-
-        paths = []
-        for state in selected:
-            chords = [_symbol_chord(symbol) for symbol in state.symbols]
-            romans = [romanize_chord(item, key, chord_index=i) for i, item in enumerate(chords)]
-            voicings = voice_lead(chords)
-            facts = analyze_relationships(romans)
-            steps = []
-            for index, (token, item, voicing, parts) in enumerate(
-                zip(state.tokens, chords, voicings, state.parts, strict=True)
-            ):
-                arc = state.colors[index]
-                leaders = sorted(parts.items(), key=lambda part: (-abs(part[1]), part[0]))[:2]
-                contributions = ", ".join(f"{name} {value:+.2f}" for name, value in leaders)
-                sources = sorted(state.sources[index])
-                source_label = "corpus estimate" if "ngram" in sources else "theory option"
-                steps.append(
-                    GeneratedStep(
-                        token=token,
-                        chord=item.raw_symbol,
-                        sources=sources,
-                        pitch_classes=list(item.pitch_classes),
-                        voicing=voicing,
-                        color=arc,
-                        score_breakdown=parts,
-                        explanation=(
-                            f"{item.raw_symbol} ({source_label}): "
-                            f"main score contributions are {contributions}."
-                        ),
-                    )
-                )
-            paths.append(
-                GeneratedPath(
-                    tokens=list(state.tokens),
-                    chords=[item.raw_symbol for item in chords],
-                    steps=steps,
-                    facts=facts,
-                    score=state.score,
-                )
-            )
-        warnings = []
-        if len(paths) < request.k:
-            warnings.append(
-                f"Only {len(paths)} distinct paths satisfy the constraints (requested {request.k})."
-            )
-        return GenerateResponse(
-            key=key,
-            genre=genre,
-            paths=paths,
-            corpus_version=version,
-            latency_ms=round((time.perf_counter() - started) * 1000, 2),
-            warnings=warnings,
-        )
+        return ()

@@ -22,7 +22,10 @@ _REPAIR_ADVICE = {
         "chord positions or harmonic roles."
     ),
     "figure_provenance": "Omit figure names and describe the measured musical behavior.",
-    "objective_emotion": "Describe measured features; do not assert an emotion as objective fact.",
+    "objective_emotion": (
+        "Describe measured features in neutral terms. Omit mood and emotion words, "
+        "including those in the question."
+    ),
     "song_provenance": (
         "Omit song, artist and title names unless the exact identity is authorized by "
         "the cited example fact. An opaque song/database ID does not establish a title "
@@ -152,5 +155,11 @@ def repair_advice(
     rules = {code.rsplit(":", 1)[-1] for code in codes}
     advice = [_REPAIR_ADVICE[rule] for rule in _REPAIR_ADVICE if rule in rules]
     if "song_provenance" in rules:
-        advice.append(song_reference_hints(facts or {}, tool_results or {}))
+        if any(fact_id.startswith("example:") for fact_id in facts or {}):
+            advice.append(song_reference_hints(facts or {}, tool_results or {}))
+        else:
+            advice.append(
+                "No example facts are available. Keep the claim about the musical evidence "
+                "and omit any mention of songs, tracks, artists, albums or recordings."
+            )
     return " ".join(advice) or "Return an object with a claims array matching the required schema."
