@@ -292,3 +292,50 @@ model passes on the benchmark. Ranked candidates, scores and citations
 matched on 15 eligible held-out prompts. The live 40-case F76 evaluation
 matched all ten scores on the previous branch and main. The local runs cost
 $6.54 total. [Final F76 report](assistant-latency-2026-11-29/f76/fast-suggestions.md).
+
+## Full-answer latency
+
+With `HCG_LLM_FAST_EXPLANATION=true` and Haiku 5.5 configured, the
+assistant uses Haiku to draft the explanation. It keeps one attempt with
+the configured explanation model if the draft provides no valid claim
+or the draft provider fails. Both models use the same claim validator.
+Plain comparisons of two literal chord sequences can answer directly from
+both analyses when each has a registered, validated observation. A plain
+four-chord generation request can finish from two distinct validated
+relationships in its suggestion. Plain next-chord requests can finish
+from a measured fit and a corpus observation when the confirmed top
+recommendation supports both. The confirmed intent still controls recommendations and their ranking.
+
+The previous branch (`208e7a1`, Sonnet 5.5 for explanations) and the final
+candidate (`5778f49`, Haiku 5.5 draft with Sonnet 5.5 repair) completed the
+same 50 warm requests and returned suggestions for the same 30. The runs
+used the live models, the same local seeded fixture and SQLite, in separate
+temporary worktrees. Raw report labels are `fast-suggestions-voicing` and
+`full-verified`.
+
+| Client measurement | Previous median / p95 | Draft and repair median / p95 |
+|---|---:|---:|
+| Suggestions | 0.261 / 1.590 s | 0.255 / 1.785 s |
+| First explanation after suggestions | 0.012 / 0.027 s | 0.007 / 0.021 s |
+| Full answer | 4.034 / 8.102 s | 2.376 / 4.198 s |
+
+All targets passed. Each plain comparison returned two cited claims.
+Latency-run fallbacks were 3 on the previous branch and
+2 on the final branch, including two clarifications in each.
+The intermediate comparison build had one slow, grounded generation fallback
+at 9.442 s. The final build answers that plain request from two distinct
+registered relationships. The following build missed full-answer p95 at
+5.108 s before plain recommendations received the same evidence-backed path.
+Production and browser-rendered timing remain unmeasured.
+
+Haiku alone matched the standard quality scores but left two non-clarification
+cases without claims in its F76 run. The integrated path retains a second
+model and adds guidance to ground each named relationship in the exact move.
+Plain comparisons use evidence for both sides. When both models fail and no
+cited opening exists, recommendation and similarity responses can retain an
+observation from the input analysis. The final live F76 run matched all ten
+scores on the previous branch and main. Every non-clarification request had
+at least one validated claim. One explanation fell back to five registered
+relationship claims when its model drafts failed validation. The experiments
+cost $0.98 total.
+[Final F76 report](assistant-latency-2026-11-29/f76/full-answer.md).
