@@ -38,6 +38,7 @@ from app.ai.state import (
     ParsedIntent,
     Route,
 )
+from app.ai.suggestion_explanation import suggestion_claim
 from app.ai.text import extract_chords
 from app.ai.tools import HarmonicTools, ToolError
 from app.ai.usage import (
@@ -499,6 +500,8 @@ def _kept_claims(
     accepted: list[Claim],
     dropped: list[str],
     late_error: str | None = None,
+    *,
+    opening: Claim | None = None,
 ) -> dict[str, Any]:
     """Finish the explain node with the claims already validated (and maybe streamed)."""
     lifecycle("repair_succeeded" if attempt else "first_pass_valid")
@@ -507,7 +510,8 @@ def _kept_claims(
         emit_metric("ai_validation_failure_count", 1)
     if late_error:
         notes.append(late_error)
-    update: dict[str, Any] = {"explanation": ExplanationDraft(claims=accepted), "fallback": False}
+    claims = [opening, *accepted] if opening else accepted
+    update: dict[str, Any] = {"explanation": ExplanationDraft(claims=claims), "fallback": False}
     if notes:
         update["errors"] = [*state.get("errors", []), *notes]
     return update
@@ -1066,6 +1070,7 @@ class AssistantWorkflow:
         tool_results: dict[str, Any],
         accepted: list[Claim],
         dropped: list[str],
+        opening: Claim | None = None,
     ) -> None:
         """Validate each model claim on its own and publish it as soon as it passes.
 
@@ -1082,7 +1087,7 @@ class AssistantWorkflow:
             raw_claims = stream(prompt)
         publish = _stream_writer()
         for index, raw in enumerate(raw_claims):
-            if len(accepted) == 8:
+            if len(accepted) + int(opening is not None) == 8:
                 # ExplanationDraft's limit; extra claims are never shown.
                 dropped.append(f"claim:{index}:limit")
                 continue
@@ -1090,6 +1095,8 @@ class AssistantWorkflow:
                 claim = raw if isinstance(raw, Claim) else Claim.model_validate(raw)
             except ValidationError:
                 dropped.append(f"claim:{index}:schema")
+                continue
+            if opening is not None and claim.text == opening.text:
                 continue
             codes = validate_claims([claim], facts, tool_results)
             if codes:
@@ -1117,6 +1124,9 @@ class AssistantWorkflow:
             )
 
         lifecycle("started")
+        opening = suggestion_claim(state)
+        if opening is not None:
+            _stream_writer()(("claim", opening))
         fallback_kind = "no_model" if self.explanation_model is None else "no_facts"
         if self.explanation_model is not None and facts:
             context = {
@@ -1160,10 +1170,12 @@ class AssistantWorkflow:
                     lifecycle("repair_attempted")
                 accepted: list[Claim] = []
                 dropped: list[str] = []
-                keep = partial(_kept_claims, state, lifecycle, attempt, accepted, dropped)
+                keep = partial(
+                    _kept_claims, state, lifecycle, attempt, accepted, dropped, opening=opening
+                )
                 try:
                     self._valid_claims(
-                        prompt, facts, state.get("tool_results", {}), accepted, dropped
+                        prompt, facts, state.get("tool_results", {}), accepted, dropped, opening
                     )
                     if not accepted:
                         raise ClaimValidationError(dropped or ["claims:none_valid"])
@@ -1225,6 +1237,8 @@ class AssistantWorkflow:
         # The analyzer already supplies registered, cited explanations.
         # Preserve that useful answer when generated prose is unavailable.
         deterministic = _relationship_claims(state, facts) if route == "explain" else []
+        if opening is not None:
+            deterministic = [opening]
         return {
             "explanation": ExplanationDraft(claims=deterministic) if deterministic else None,
             "fallback_message": message,
