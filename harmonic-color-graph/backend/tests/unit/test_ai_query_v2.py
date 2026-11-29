@@ -224,7 +224,7 @@ def test_model_timeout_fallback_retains_budget_reservation():
         app.dependency_overrides.clear()
 
 
-def test_workflow_timeout_retains_budget_reservation():
+def test_workflow_timeout_retains_budget_reservation(caplog):
     class TimedOutWorkflow:
         def stream(self, _query):
             yield "step", {"stage": "model"}
@@ -234,8 +234,17 @@ def test_workflow_timeout_retains_budget_reservation():
         workflow_factory=lambda _session, _meter: TimedOutWorkflow(), budget=Decimal("0.40")
     )
     try:
-        response = client.post("/v2/ai/query", json={"query": "Explain C G"})
+        with caplog.at_level("INFO", logger="hcg.ai"):
+            response = client.post("/v2/ai/query", json={"query": "Explain C G"})
         assert _events(response)[-1] == "error"
+        query = next(
+            line
+            for record in caplog.records
+            if record.name == "hcg.ai"
+            if (line := json.loads(record.getMessage())).get("event") == "ai_query"
+        )
+        assert query["fallback_cause"] == "outage"
+        assert query["error_codes"] == ["timeout"]
         with factory() as session:
             row = session.execute(select(ai_query_logs)).one()._mapping
             assert row["error_category"] == "timeout"

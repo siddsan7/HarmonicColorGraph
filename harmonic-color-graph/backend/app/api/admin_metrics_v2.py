@@ -74,6 +74,38 @@ def _redis_snapshot(url: str | None) -> dict:
     return snapshot
 
 
+def _fallback_window(session: Session, cutoff: datetime) -> tuple[Counter[str], int]:
+    causes: Counter[str] = Counter()
+    answerable = 0
+    final = ai_query_logs.c.final
+    json_type = (
+        func.jsonb_typeof if session.get_bind().dialect.name == "postgresql" else func.json_type
+    )
+    stmt = (
+        select(
+            json_type(final) == "object",
+            final["route"].as_string(),
+            final["fallback"],
+            final["errors"],
+            ai_query_logs.c.error_category,
+        )
+        .where(ai_query_logs.c.created_at >= cutoff)
+        .execution_options(yield_per=1_000)
+    )
+    with session.execute(stmt) as rows:
+        for completed, route, fallback, errors, error_category in rows:
+            if completed:
+                cause = fallback_cause(route, bool(fallback), errors or [])
+                answerable += cause != CLARIFY
+                if cause:
+                    causes[cause] += 1
+            elif error_category in _OUTAGE_CATEGORIES:
+                # The workflow raised before a final answer; the user saw an error.
+                answerable += 1
+                causes[OUTAGE] += 1
+    return causes, answerable
+
+
 def _snapshot(session: Session, settings: AppSettings, now: datetime) -> dict:
     cutoff = now - timedelta(hours=24)
     status_rows = session.execute(
@@ -117,7 +149,6 @@ def _snapshot(session: Session, settings: AppSettings, now: datetime) -> dict:
             ai_query_logs.c.cost_usd,
             ai_query_logs.c.tokens_in,
             ai_query_logs.c.tokens_out,
-            ai_query_logs.c.error_category,
         )
         .where(ai_query_logs.c.created_at >= cutoff)
         .order_by(ai_query_logs.c.created_at.desc())
@@ -135,8 +166,7 @@ def _snapshot(session: Session, settings: AppSettings, now: datetime) -> dict:
         lambda: {"count": 0, "cost_usd": Decimal("0"), "tokens_in": 0, "tokens_out": 0}
     )
     tools: Counter[str] = Counter()
-    fallback_count = completed = failed = 0
-    causes: Counter[str] = Counter()
+    fallback_count = completed = 0
     for (
         model,
         model_usage,
@@ -145,7 +175,6 @@ def _snapshot(session: Session, settings: AppSettings, now: datetime) -> dict:
         cost_usd,
         incoming,
         outgoing,
-        error_category,
     ) in ai_rows:
         amount = Decimal(str(cost_usd or 0))
         usage = model_usage or {}
@@ -169,19 +198,9 @@ def _snapshot(session: Session, settings: AppSettings, now: datetime) -> dict:
         if isinstance(final, dict):
             completed += 1
             fallback_count += bool(final.get("fallback"))
-            cause = fallback_cause(
-                final.get("route"), bool(final.get("fallback")), final.get("errors") or []
-            )
-            if cause:
-                causes[cause] += 1
-        elif error_category in _OUTAGE_CATEGORIES:
-            # The workflow raised before a final answer; the user saw an error.
-            causes[OUTAGE] += 1
-            failed += 1
-    # Rate targets exclude clarifying questions, which fall back by design.
-    answerable = completed - causes[CLARIFY] + failed
-    rejected_rate = round(causes[REJECTED] / answerable, 4) if answerable else None
-    outage_rate = round(causes[OUTAGE] / answerable, 4) if answerable else None
+    causes, answerable = _fallback_window(session, cutoff)
+    rejected_rate = causes[REJECTED] / answerable if answerable else None
+    outage_rate = causes[OUTAGE] / answerable if answerable else None
     alerts = []
     if causes[OUTAGE]:
         alerts.append("ai_outage_fallback")
@@ -219,8 +238,10 @@ def _snapshot(session: Session, settings: AppSettings, now: datetime) -> dict:
             "tokens_out": int(ai_totals[3]),
             "fallback_rate": round(fallback_count / completed, 4) if completed else None,
             "fallback_by_cause": {cause: causes[cause] for cause in CAUSES},
-            "rejected_fallback_rate": rejected_rate,
-            "outage_fallback_rate": outage_rate,
+            "rejected_fallback_rate": round(rejected_rate, 4)
+            if rejected_rate is not None
+            else None,
+            "outage_fallback_rate": round(outage_rate, 4) if outage_rate is not None else None,
             "alerts": alerts,
             "models": [
                 {"model": name, **{**row, "cost_usd": round(float(row["cost_usd"]), 6)}}

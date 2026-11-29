@@ -33,8 +33,8 @@ def load_rows(path: Path) -> dict[str, list[dict[str, Any]]]:
 
 
 def _cause(row: dict[str, Any]) -> str | None:
-    if "error" in row:
-        # The workflow raised; the user would have seen an error, not an answer.
+    if "error" in row and "fallback" not in row:
+        # Legacy error rows did not distinguish workflow failures from scoring errors.
         return OUTAGE
     return fallback_cause(
         row.get("actual_route"), bool(row.get("fallback")), row.get("error_codes") or []
@@ -42,6 +42,7 @@ def _cause(row: dict[str, Any]) -> str | None:
 
 
 def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    rows = [row for row in rows if row.get("error") != "not_run"]
     causes = Counter(cause for row in rows if (cause := _cause(row)))
     # Codes look like "explanation_validation_failed:ClaimValidationError:claim:0:a,claim:1:b".
     codes = Counter(
@@ -49,7 +50,7 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         for row in rows
         if _cause(row) == REJECTED
         for code in row.get("error_codes") or []
-        if code.startswith("explanation_")
+        if code.startswith("explanation_validation_failed")
         for part in code.split(",")
     )
     answerable = len(rows) - causes[CLARIFY]
@@ -77,9 +78,9 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 def render_markdown(report: dict[str, dict[str, Any]]) -> str:
     lines = [
-        "| Arm | Answerable | Rejected | Outage | No evidence | Clarify | Rejected rate | "
-        "Per repeat |",
-        "|---|---:|---:|---:|---:|---:|---:|---|",
+        "| Arm | Answerable | Rejected | Outage | No evidence | Prompt limit | Clarify | "
+        "Rejected rate | Per repeat |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for arm, data in report.items():
         causes = data["by_cause"]
@@ -89,7 +90,7 @@ def render_markdown(report: dict[str, dict[str, Any]]) -> str:
         ]
         lines.append(
             f"| {arm} | {data['answerable']} | {causes['rejected']} | {causes['outage']} | "
-            f"{causes['no_evidence']} | {causes['clarify']} | "
+            f"{causes['no_evidence']} | {causes['prompt_limit']} | {causes['clarify']} | "
             f"{'n/a' if rate is None else f'{rate:.1%}'} | "
             f"{', '.join(per_repeat)} |"
         )

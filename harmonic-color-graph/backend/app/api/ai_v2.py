@@ -240,6 +240,7 @@ class AIQueryRuntime:
                             "trace_id": telemetry.current_trace_id(),
                             "query_id": str(query_id),
                             "error_category": category,
+                            "error_codes": [category],
                             "fallback": True,
                             "fallback_cause": OUTAGE,
                         },

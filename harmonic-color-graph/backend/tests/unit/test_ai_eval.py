@@ -5,6 +5,7 @@ from decimal import Decimal
 
 from app.ai.state import AssistantCandidate, AssistantResponse, Claim, ParsedIntent
 from tests.eval.ai import _candidate_axes, _measure, load_cases, run, summarize
+from tests.eval.fallback_report import summarize as summarize_fallbacks
 from tests.eval.fixtures import seeded_tools
 
 
@@ -107,6 +108,20 @@ def test_provider_failure_reserves_request_bound(monkeypatch):
     assert report["unknown_cost_cases"] == ["recommend-01"]
     assert Decimal(report["cost_usd"]) >= Decimal("0.75")
     assert report["metered_cost_usd"] == "0"
+
+
+def test_scoring_failure_preserves_the_final_fallback_cause(monkeypatch):
+    def fail_scoring(*args):
+        raise ValueError("scoring failed")
+
+    monkeypatch.setattr("tests.eval.ai._measure", fail_scoring)
+    clarify = next(case for case in load_cases() if case["intent"]["route"] == "clarify")
+    report = run(cases=[clarify], live=False, max_cost_usd=Decimal("1"), fixture=True)
+    assert not report["passed"]
+    assert report["cases"][0]["error"] == "ValueError"
+    assert report["cases"][0]["fallback"]
+    assert summarize_fallbacks(report["cases"])["by_cause"]["clarify"] == 1
+    assert summarize_fallbacks(report["cases"])["by_cause"]["outage"] == 0
 
 
 def test_intent_axis_uses_authoritative_recommendation_delta():
