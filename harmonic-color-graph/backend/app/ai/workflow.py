@@ -244,6 +244,22 @@ def _structured_method(
     return "function_calling"
 
 
+def preload_model_client() -> bool:
+    """Import the Anthropic client at start-up when a key is configured.
+
+    Importing `langchain_anthropic` (and the Anthropic SDK under it) takes
+    seconds. Done lazily, the first assistant request in every process paid it
+    after the first SSE byte; measured end to end, a cold assistant request is
+    faster when the import happens before the server starts serving. Other
+    routes' cold starts pay the import instead. Returns whether it ran.
+    """
+    if not os.getenv("ANTHROPIC_API_KEY"):
+        return False
+    import langchain_anthropic  # noqa: F401
+
+    return True
+
+
 def _llm_calls(
     meter: UsageMeter | None = None,
 ) -> tuple[StructuredCall | None, StructuredCall | None]:

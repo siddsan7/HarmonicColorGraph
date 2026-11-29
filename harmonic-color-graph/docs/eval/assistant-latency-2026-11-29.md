@@ -58,6 +58,28 @@ SDK inside its first assistant request (`-X importtime`: about 4 s for
 modules). The 3-request cold sample of an earlier run spent 4.3 s of a 4.4 s
 first byte outside every workflow node.
 
+### Change 1: import the model client at start-up
+
+`preload_model_client()` (called from `app.main` when `ANTHROPIC_API_KEY` is
+set) imports `langchain_anthropic` before the server serves. Compared with
+an invalid API key, so model calls failed at once (unbilled 401s) and only
+the start-up path was timed; 5 fresh processes per row, machine shared with
+other heavy jobs:
+
+| Client import | Start-up to ready | First byte after ready | Spawn to final |
+|---|---:|---:|---:|
+| Lazy, in the first request (before) | 6.4 s | 6.0 s | 13.6 s |
+| Background thread, query at once | 6.7 s | 6.1 s | 13.7 s |
+| Background thread, 6 s idle first | 5.8 s | 0.6 s | 7.5 s |
+| At start-up (after) | 8.8 s | 0.34 s | 10.0 s |
+
+Importing at start-up shortens a cold assistant request by ~3.6 s end to
+end, and the first byte no longer waits for the import. The cost: every cold
+start of the API, for any route, takes ~2.5 s longer before it serves. A
+background thread avoids that cost but only helps an instance that stayed up
+for several seconds before its first assistant query. Warm requests are
+unaffected.
+
 ## The unaccounted production time
 
 The production request (8.9 s total, 0.24 s first byte, ~3.5 s not covered
