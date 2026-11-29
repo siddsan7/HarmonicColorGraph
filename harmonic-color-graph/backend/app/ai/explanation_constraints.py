@@ -7,14 +7,21 @@ from collections.abc import Mapping
 from typing import Any
 
 from app.ai.validators import _REGISTRY, _example_identities, _symbols
+from app.theory.relationships_v2 import RULES
 
 MAX_HINT_BYTES = 2048
+# Optional evidence hints have a budget separate from the symbol list.
+MAX_EXTRA_HINT_BYTES = 4096
 # Eight claims can each report seven validator codes; retain repair headroom.
 REPAIR_HEADROOM_BYTES = 4608
+_RELATIONSHIP_NAMES = {rule.id: rule.name for rule in RULES}
 _REPAIR_ADVICE = {
     "fact_coverage": "Cite exact IDs present in facts; do not invent or shorten IDs.",
-    "chord_provenance": "Use only chord symbols present in tool_results, or omit chord names.",
-    "figure_provenance": "Use only figures present in tool_results, or omit figure names.",
+    "chord_provenance": (
+        "Omit chord symbols, note names and key names. Describe a supported feature using "
+        "chord positions or harmonic roles."
+    ),
+    "figure_provenance": "Omit figure names and describe the measured musical behavior.",
     "objective_emotion": "Describe measured features; do not assert an emotion as objective fact.",
     "song_provenance": (
         "Omit song, artist and title names unless the exact identity is authorized by "
@@ -22,7 +29,9 @@ _REPAIR_ADVICE = {
         "or artist. Describe the chord progression instead when that identity is absent."
     ),
     "theory_registry": (
-        "Use only registered theory IDs supported by relationship facts, or omit theory labels."
+        "Copy the exact registered relationship name and ID if a cited relationship fact "
+        "supports it. Otherwise use an eligible fact to describe the observed behavior in "
+        "plain language, omit theory names and IDs, and set theory_labels to []."
     ),
     "relationship_span": (
         "A relationship fact ID ends with the chord indices it covers. When a claim names a "
@@ -56,13 +65,15 @@ def song_reference_hints(facts: Mapping[str, Any], tool_results: Mapping[str, An
     return prefix + json.dumps(references, ensure_ascii=False, separators=(",", ":"))
 
 
-def explanation_hints(facts: Mapping[str, Any], tool_results: Mapping[str, Any]) -> str:
-    """Return compact optional hints; full evidence remains authoritative.
-
-    Large evidence must not create another unbounded copy in the prompt. Omit
-    hints as a whole when they exceed the cap, rather than imply a partial list
-    is the complete set of permitted symbols.
-    """
+def explanation_hints(
+    facts: Mapping[str, Any],
+    tool_results: Mapping[str, Any],
+    *,
+    max_bytes: int = MAX_HINT_BYTES + MAX_EXTRA_HINT_BYTES,
+) -> str:
+    """Fit complete hints in the available UTF-8 bytes, starting with symbols."""
+    if max_bytes <= 0:
+        return ""
     chords, figures = _symbols(tool_results)
     labels = {
         fact_id.split(":", 2)[1]
@@ -79,7 +90,56 @@ def explanation_hints(facts: Mapping[str, Any], tool_results: Mapping[str, Any])
         + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         + " Symbol availability alone is not claim support; cite facts that support each claim.\n"
     )
-    return hint if len(hint.encode("utf-8")) <= MAX_HINT_BYTES else ""
+    core_bytes = len(hint.encode("utf-8"))
+    if core_bytes > min(MAX_HINT_BYTES, max_bytes):
+        return ""
+    extra_bytes_left = min(MAX_EXTRA_HINT_BYTES, max_bytes - core_bytes)
+    if not extra_bytes_left:
+        return hint
+    names = {label: _RELATIONSHIP_NAMES[label] for label in sorted(labels)}
+    relationship_hint = (
+        "Evidenced relationship names by registry ID: "
+        + json.dumps(names, ensure_ascii=False, separators=(",", ":"))
+        + "\n"
+        if names
+        else ""
+    )
+    # Optional extras have their own budget so they never displace the symbol list.
+    for extra in (
+        relationship_hint,
+        _citable_fact_ids(facts),
+        _song_identities(facts, tool_results),
+    ):
+        extra_bytes = len(extra.encode("utf-8"))
+        if extra_bytes <= extra_bytes_left:
+            hint += extra
+            extra_bytes_left -= extra_bytes
+    return hint
+
+
+def _citable_fact_ids(facts: Mapping[str, Any]) -> str:
+    """List exact fact IDs so citations are copied rather than reconstructed.
+
+    The validator rejects citing a relationship fact outside the registry, so
+    those IDs are left out rather than offered.
+    """
+    citable = [
+        fact_id
+        for fact_id in sorted(facts)
+        if not fact_id.startswith("relationship:") or fact_id.split(":", 2)[1] in _REGISTRY
+    ]
+    return (
+        "Citable fact_ids (copy exactly): "
+        + json.dumps(citable, ensure_ascii=False, separators=(",", ":"))
+        + "\n"
+    )
+
+
+def _song_identities(facts: Mapping[str, Any], tool_results: Mapping[str, Any]) -> str:
+    """Name the only song identities a claim may use, before the first draft."""
+    if not any(fact_id.startswith("example:") for fact_id in facts):
+        return "No example facts are present: do not name songs, artists or titles.\n"
+    return song_reference_hints(facts, tool_results) + "\n"
 
 
 def repair_advice(
