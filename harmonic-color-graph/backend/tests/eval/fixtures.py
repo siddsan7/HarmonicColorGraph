@@ -16,8 +16,11 @@ class _Examples:
 
 
 class _Facts:
+    def __init__(self, all_exist: bool = False):
+        self.all_exist = all_exist
+
     def existing_ids(self, fact_ids):
-        return set()
+        return set(fact_ids) if self.all_exist else set()
 
 
 class _Vectors:
@@ -127,7 +130,9 @@ class _Patterns:
         return []
 
 
-def seeded_tools() -> HarmonicTools:
+def seeded_tools(*, transition_facts: bool = False) -> HarmonicTools:
+    """`transition_facts=True` treats every global transition fact as stored, as the
+    production corpus does, so recommendations carry fact IDs (latency harness)."""
     counts = {"M:I": 60, "M:ii": 24, "M:IV": 48, "M:V": 53, "M:V7": 21, "M:vi": 37}
     ngrams = InMemoryNgramStore(version="ai-eval-v1")
     ngrams.add_row(
@@ -142,7 +147,7 @@ def seeded_tools() -> HarmonicTools:
     predictor = KNPredictor(ngrams)
     return HarmonicTools(
         ToolServices(
-            recommendations=RecommendationService(predictor, _Examples(), _Facts()),
+            recommendations=RecommendationService(predictor, _Examples(), _Facts(transition_facts)),
             substitutes=SubstitutionService(predictor, lambda history, key, prediction: []),
             similarity=SimilarityService(_Vectors()),
             graph=GraphService(_Graph()),
