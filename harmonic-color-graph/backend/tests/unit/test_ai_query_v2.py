@@ -1,5 +1,6 @@
 """F73 SSE, rate, budget, and audit behavior."""
 
+import json
 from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import uuid4
@@ -437,5 +438,28 @@ def test_preview_precedes_final_but_only_final_is_success_audited():
             row = session.execute(select(ai_query_logs)).one()._mapping
             assert row["final"] == final.model_dump(mode="json")
             assert row["error_category"] is None
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_outage_fallback_is_logged_with_cause_and_alert(caplog):
+    # No explanation model is configured, so the answer is an outage fallback.
+    client, _factory = _client(
+        workflow_factory=lambda _session, _meter: AssistantWorkflow(_tools()),
+        budget=Decimal("0.40"),
+    )
+    try:
+        with caplog.at_level("INFO", logger="hcg.ai"):
+            response = client.post("/v2/ai/query", json={"query": "Explain C G"})
+        assert _events(response)[-1] == "final"
+        lines = [json.loads(record.getMessage()) for record in caplog.records]
+        query = next(line for line in lines if line.get("event") == "ai_query")
+        assert query["fallback"] is True
+        assert query["fallback_cause"] == "outage"
+        assert "explanation_model_unavailable" in query["error_codes"]
+        assert any(
+            line.get("event") == "ai_outage_fallback" and record.levelname == "WARNING"
+            for line, record in zip(lines, caplog.records, strict=True)
+        )
     finally:
         app.dependency_overrides.clear()

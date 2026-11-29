@@ -829,6 +829,9 @@ class AssistantWorkflow:
 
         lifecycle("started")
         fallback_kind = "no_model" if self.explanation_model is None else "no_facts"
+        if self.explanation_model is None and facts:
+            # Record the outage so logs and metrics can tell it from no evidence.
+            error_code = "explanation_model_unavailable"
         if self.explanation_model is not None and facts:
             context = {
                 "user_query": state["raw_user_query"],

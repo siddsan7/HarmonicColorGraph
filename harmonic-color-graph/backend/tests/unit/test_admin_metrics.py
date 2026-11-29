@@ -88,6 +88,34 @@ def test_admin_metrics_require_token_and_report_aggregates():
             )
         )
 
+        for final, category in (
+            (
+                {
+                    "route": "explain",
+                    "fallback": True,
+                    "errors": ["explanation_validation_failed:x"],
+                },
+                None,
+            ),
+            ({"route": "clarify", "fallback": True, "errors": []}, None),
+            (None, "timeout"),
+        ):
+            connection.execute(
+                ai_query_logs.insert().values(
+                    query_id=uuid4(),
+                    created_at=now - timedelta(minutes=2),
+                    ip_hash="h",
+                    user_query="q",
+                    final=final,
+                    error_category=category,
+                    model_usage={},
+                    tokens_in=0,
+                    tokens_out=0,
+                    cost_usd=Decimal("0"),
+                    latency_ms=1,
+                )
+            )
+
     settings = AppSettings(HCG_JOBS_ADMIN_TOKEN="test-token", DATABASE_URL="sqlite://")
 
     def session_override():
@@ -117,6 +145,16 @@ def test_admin_metrics_require_token_and_report_aggregates():
     assert sum(row["cost_usd"] for row in data["ai"]["models"]) == 0.125
     assert data["ai"]["tools"] == [{"tool": "recommend_next", "count": 1}]
     assert data["ai"]["fallback_rate"] == 1.0
+    # Three answerable requests (clarify excluded): one each of the other causes.
+    assert data["ai"]["fallback_by_cause"] == {
+        "clarify": 1,
+        "outage": 1,
+        "rejected": 1,
+        "no_evidence": 1,
+    }
+    assert data["ai"]["rejected_fallback_rate"] == round(1 / 3, 4)
+    assert data["ai"]["outage_fallback_rate"] == round(1 / 3, 4)
+    assert data["ai"]["alerts"] == ["ai_outage_fallback", "ai_rejected_fallback_rate_high"]
     assert "private query text" not in response.text
     assert "private-hash" not in response.text
 

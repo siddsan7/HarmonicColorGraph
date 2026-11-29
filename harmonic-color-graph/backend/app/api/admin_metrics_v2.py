@@ -16,6 +16,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.ai.fallback import CAUSES, CLARIFY, OUTAGE, REJECTED, fallback_cause
 from app.ai.logs import ai_query_logs
 from app.api.jobs_v2 import _admin
 from app.core.config import AppSettings
@@ -24,6 +25,11 @@ from app.db.session import get_session
 
 router = APIRouter(prefix="/v2/admin", tags=["admin-v2"])
 _MAX_SAMPLES = 50_000
+
+
+# Daily ceiling for template answers caused by rejected claims (target p50 <= 5%).
+REJECTED_FALLBACK_ALERT_RATE = 0.08
+_OUTAGE_CATEGORIES = {"timeout", "workflow_failed"}
 
 
 def _percentile(values: list[float], percent: int) -> float | None:
@@ -111,6 +117,7 @@ def _snapshot(session: Session, settings: AppSettings, now: datetime) -> dict:
             ai_query_logs.c.cost_usd,
             ai_query_logs.c.tokens_in,
             ai_query_logs.c.tokens_out,
+            ai_query_logs.c.error_category,
         )
         .where(ai_query_logs.c.created_at >= cutoff)
         .order_by(ai_query_logs.c.created_at.desc())
@@ -128,8 +135,18 @@ def _snapshot(session: Session, settings: AppSettings, now: datetime) -> dict:
         lambda: {"count": 0, "cost_usd": Decimal("0"), "tokens_in": 0, "tokens_out": 0}
     )
     tools: Counter[str] = Counter()
-    fallback_count = completed = 0
-    for model, model_usage, tool_names, final, cost_usd, incoming, outgoing in ai_rows:
+    fallback_count = completed = failed = 0
+    causes: Counter[str] = Counter()
+    for (
+        model,
+        model_usage,
+        tool_names,
+        final,
+        cost_usd,
+        incoming,
+        outgoing,
+        error_category,
+    ) in ai_rows:
         amount = Decimal(str(cost_usd or 0))
         usage = model_usage or {}
         if not usage and model:
@@ -152,6 +169,24 @@ def _snapshot(session: Session, settings: AppSettings, now: datetime) -> dict:
         if isinstance(final, dict):
             completed += 1
             fallback_count += bool(final.get("fallback"))
+            cause = fallback_cause(
+                final.get("route"), bool(final.get("fallback")), final.get("errors") or []
+            )
+            if cause:
+                causes[cause] += 1
+        elif error_category in _OUTAGE_CATEGORIES:
+            # The workflow raised before a final answer; the user saw an error.
+            causes[OUTAGE] += 1
+            failed += 1
+    # Rate targets exclude clarifying questions, which fall back by design.
+    answerable = completed - causes[CLARIFY] + failed
+    rejected_rate = round(causes[REJECTED] / answerable, 4) if answerable else None
+    outage_rate = round(causes[OUTAGE] / answerable, 4) if answerable else None
+    alerts = []
+    if causes[OUTAGE]:
+        alerts.append("ai_outage_fallback")
+    if rejected_rate is not None and rejected_rate > REJECTED_FALLBACK_ALERT_RATE:
+        alerts.append("ai_rejected_fallback_rate_high")
 
     redis = _redis_snapshot(settings.redis_url)
     return {
@@ -183,6 +218,10 @@ def _snapshot(session: Session, settings: AppSettings, now: datetime) -> dict:
             "tokens_in": int(ai_totals[2]),
             "tokens_out": int(ai_totals[3]),
             "fallback_rate": round(fallback_count / completed, 4) if completed else None,
+            "fallback_by_cause": {cause: causes[cause] for cause in CAUSES},
+            "rejected_fallback_rate": rejected_rate,
+            "outage_fallback_rate": outage_rate,
+            "alerts": alerts,
             "models": [
                 {"model": name, **{**row, "cost_usd": round(float(row["cost_usd"]), 6)}}
                 for name, row in sorted(models.items())
