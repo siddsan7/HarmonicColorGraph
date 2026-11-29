@@ -252,3 +252,43 @@ generation inputs for opening content, stream order, cited candidate evidence,
 and agreement with the final answer. Backend, AI, and frontend gates passed.
 The two implementation rounds and the control cost $4.07 total.
 [Final F76 report](assistant-latency-2026-11-29/f76/first-explanation.md).
+
+## Direct parsing for explicit next-chord requests
+
+A local parser handles complete major-key requests with one supported color
+direction and a literal chord sequence. It uses the existing recommendation,
+validation and ranking tools. Other forms still use the intent model.
+The comparison excludes brightness increases, surprise increases and minor
+keys from local parsing after held-out checks found different model decisions.
+Generation also reuses the speculative search when only the confirmed path
+count changes, applying the same shortlist, diversity rules and warnings.
+The voice-leading search skips secondary costs when primary motion already
+loses. In 68 comparisons it returned exactly the baseline voicings.
+No prior model answer or suggestions are cached across requests.
+
+Each branch completed the same 50 warm requests in the same order. Both runs
+returned previews for the same 30 requests. The control used `6528275` and the
+updated version used `8aa6b85`. Of the 30 previews, 16 came from
+locally parsed requests. Measurements are local client events, with live
+models, seeded tools and SQLite.
+
+| Client measurement | Previous median / p95 | Direct parsing median / p95 |
+|---|---:|---:|
+| Suggestions | 1.039 / 1.769 s | 0.261 / 1.590 s |
+| First explanation after suggestions | 0.005 / 0.007 s | 0.012 / 0.027 s |
+| Full answer | 4.225 / 8.242 s | 4.034 / 8.102 s |
+
+An earlier parser-only run in the synced worktree missed both targets under
+host load. The integrated generation run without voice-leading pruning also
+missed p95 (4.513 s), with a 12.094 s first-byte stall in one sample. The
+control and final measurements ran in temporary worktrees
+outside that folder. Suggestions met the strict 1 s median and 2 s p95 targets. The control and
+final raw reports use labels `fast-suggestions-control` and
+`fast-suggestions-voicing`. Coverage and latency with production traffic and
+its database remain unmeasured.
+
+The tool-backed response matched for 18 eligible intent samples across two
+model passes on the benchmark. Ranked candidates, scores and citations
+matched on 15 eligible held-out prompts. The live 40-case F76 evaluation
+matched all ten scores on the previous branch and main. The local runs cost
+$6.54 total. [Final F76 report](assistant-latency-2026-11-29/f76/fast-suggestions.md).
