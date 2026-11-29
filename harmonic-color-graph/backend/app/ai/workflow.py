@@ -26,7 +26,7 @@ from app.ai.explanation_constraints import (
     explanation_hints,
     repair_advice,
 )
-from app.ai.intent_fallback import explicit_axes, explicit_next_chord_command
+from app.ai.intent_fallback import direct_recommendation, explicit_axes, explicit_next_chord_command
 from app.ai.state import (
     INTENT_AXIS_GUIDE,
     AssistantCandidate,
@@ -583,8 +583,10 @@ class AssistantWorkflow:
         intent_model: StructuredCall | None = None,
         explanation_model: StructuredCall | None = None,
         lookup_scope: Callable[[], AbstractContextManager[HarmonicTools]] | None = None,
+        parse_direct_recommendations: bool = False,
     ) -> None:
         self.lookup_scope = lookup_scope
+        self.parse_direct_recommendations = parse_direct_recommendations
         self.tools = tools
         self.intent_model = intent_model
         self.explanation_model = explanation_model
@@ -657,7 +659,11 @@ class AssistantWorkflow:
     ) -> AssistantWorkflow:
         intent, explanation = _llm_calls(meter)
         return cls(
-            tools, intent_model=intent, explanation_model=explanation, lookup_scope=lookup_scope
+            tools,
+            intent_model=intent,
+            explanation_model=explanation,
+            lookup_scope=lookup_scope,
+            parse_direct_recommendations=True,
         )
 
     def run(self, query: str) -> AssistantResponse:
@@ -767,6 +773,10 @@ class AssistantWorkflow:
             yield from self.graph.stream(state, stream_mode=["updates", "custom"])
 
     def _intent_parser(self, state: AssistantState) -> dict[str, Any]:
+        if self.parse_direct_recommendations:
+            direct = direct_recommendation(state["raw_user_query"])
+            if direct is not None:
+                return {"parsed_intent": direct}
         if self.intent_model is None or self.tools is None:
             return self._parse_intent(state)
         try:
