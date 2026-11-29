@@ -79,3 +79,42 @@ def suggestion_claim(state: AssistantState) -> Claim | None:
                 if not validate_claims([claim], facts, results):
                     return claim
     return None
+
+
+def comparison_claims(state: AssistantState) -> list[Claim]:
+    """Describe both progressions from their own registered relationships."""
+    results = state.get("tool_results", {})
+    facts = state.get("fact_pool", {})
+    claims: list[Claim] = []
+    for index, name in enumerate(("first", "second")):
+        analysis = results.get(f"compare_analysis:{index}")
+        if not analysis:
+            return []
+        chords = analysis["chords"]
+        relationships = sorted(
+            analysis["relationships"],
+            key=lambda fact: (
+                fact["to_index"] != len(chords) - 1,
+                fact["category"] != "cadence",
+            ),
+        )
+        for fact in relationships:
+            start = chords[fact["from_index"]]["raw_symbol"]
+            end = chords[fact["to_index"]]["raw_symbol"]
+            label = fact["name"]
+            article = "an" if label[0].lower() in "aeiou" else "a"
+            claim = Claim(
+                text=(
+                    f"In the {name} progression, the move from {start} to {end} "
+                    f"shows {article} {label}. {fact['short_explanation']}"
+                ),
+                fact_ids=fact["fact_ids"],
+                theory_labels=[fact["id"]],
+            )
+            if not validate_claims([claim], facts, results):
+                claims.append(claim)
+                break
+        else:
+            # The model still has the full context if one side lacks a safe claim.
+            return []
+    return claims

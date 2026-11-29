@@ -121,3 +121,29 @@ def direct_recommendation(query: str) -> ParsedIntent | None:
         key=f"{match['tonic']} major",
         intent_axes={axis: strength},
     )
+
+
+_DIRECT_COMPARE = re.compile(
+    r"(?i:compare) (?P<first>[^.!?\r\n]+?) (?i:vs\.?|versus) "
+    r"(?P<second>[^.!?\r\n]+?) (?i:in) (?P<tonic>[A-G][#b]?) "
+    r"(?P<mode>(?i:major|minor))[.!?]?",
+    re.ASCII,
+)
+
+
+def direct_comparison(query: str) -> ParsedIntent | None:
+    """Recognize a plain comparison with two literal sequences and an explicit key."""
+    match = _DIRECT_COMPARE.fullmatch(query.strip())
+    if match is None:
+        return None
+    variants = [extract_chords(match[name]) for name in ("first", "second")]
+    if any(
+        chords != match[name].split() or not 2 <= len(chords) <= 16
+        for name, chords in zip(("first", "second"), variants, strict=True)
+    ):
+        return None
+    return ParsedIntent(
+        task_type="compare",
+        key=f"{match['tonic']} {match['mode'].lower()}",
+        variants=variants,
+    )

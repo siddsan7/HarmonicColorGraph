@@ -26,7 +26,12 @@ from app.ai.explanation_constraints import (
     explanation_hints,
     repair_advice,
 )
-from app.ai.intent_fallback import direct_recommendation, explicit_axes, explicit_next_chord_command
+from app.ai.intent_fallback import (
+    direct_comparison,
+    direct_recommendation,
+    explicit_axes,
+    explicit_next_chord_command,
+)
 from app.ai.state import (
     INTENT_AXIS_GUIDE,
     AssistantCandidate,
@@ -38,7 +43,7 @@ from app.ai.state import (
     ParsedIntent,
     Route,
 )
-from app.ai.suggestion_explanation import suggestion_claim
+from app.ai.suggestion_explanation import comparison_claims, suggestion_claim
 from app.ai.text import extract_chords
 from app.ai.tools import HarmonicTools, ToolError
 from app.ai.usage import (
@@ -811,6 +816,10 @@ class AssistantWorkflow:
             yield from self.graph.stream(state, stream_mode=["updates", "custom"])
 
     def _intent_parser(self, state: AssistantState) -> dict[str, Any]:
+        if self.explanation_repair_model is not None:
+            comparison = direct_comparison(state["raw_user_query"])
+            if comparison is not None:
+                return {"parsed_intent": comparison, "direct_comparison": True}
         if self.parse_direct_recommendations:
             direct = direct_recommendation(state["raw_user_query"])
             if direct is not None:
@@ -1156,10 +1165,9 @@ class AssistantWorkflow:
     def _explain(self, state: AssistantState) -> dict[str, Any]:
         """Validate bounded prose and emit one terminal lifecycle outcome.
 
-        Rates use ``started`` as the denominator; direct clarification bypasses
-        this node. Repair attempts count actual second calls. ``provider_error``
-        follows the existing exception boundary: ValueError/ValidationError stay
-        validation failures, including those raised by a provider adapter.
+        Rates use ``started`` for requests that enter the model path. Repair
+        attempts count second calls. ValueError and ValidationError are
+        validation failures, including when raised by a provider adapter.
         """
         facts = state.get("fact_pool", {})
         error_code: str | None = None
@@ -1171,6 +1179,10 @@ class AssistantWorkflow:
                 "ai_explanation_lifecycle_count", 1, route=route, outcome=outcome, kind=kind
             )
 
+        if state.get("direct_comparison") and route == "compare":
+            claims = comparison_claims(state)
+            if claims:
+                return {"explanation": ExplanationDraft(claims=claims), "fallback": False}
         lifecycle("started")
         opening = suggestion_claim(state)
         if opening is not None:

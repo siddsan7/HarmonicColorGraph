@@ -5,7 +5,9 @@ from decimal import Decimal
 import pytest
 
 from app.ai.explanation_constraints import repair_advice
+from app.ai.intent_fallback import direct_comparison
 from app.ai.usage import request_cost_bound
+from app.ai.validators import validate_claims
 from app.ai.workflow import AssistantWorkflow
 from tests.eval.fixtures import seeded_tools
 
@@ -81,3 +83,29 @@ def test_reservation_covers_fast_attempt_at_custom_rates(monkeypatch):
 
     # One intent call, one fast draft, and one main-model repair.
     assert request_cost_bound() >= Decimal("2.6664")
+
+
+def test_plain_comparison_answers_both_sides_with_their_own_evidence():
+    def unexpected_model(prompt):
+        pytest.fail("A plain comparison with sufficient evidence requires no model call.")
+
+    workflow = AssistantWorkflow(
+        seeded_tools(),
+        intent_model=unexpected_model,
+        explanation_model=unexpected_model,
+        explanation_repair_model=unexpected_model,
+    )
+    events = list(workflow.stream("Compare C G Am vs. C F G C in C major."))
+    answer = workflow.run("Compare C G Am vs. C F G C in C major.")
+    assert not answer.fallback
+    assert [claim.theory_labels for claim in answer.claims] == [["deceptive"], ["authentic"]]
+    assert "G to Am" in answer.claims[0].text
+    assert "G to C" in answer.claims[1].text
+    assert [item["text"] for event, item in events if event == "claim"] == [
+        claim.text for claim in answer.claims
+    ]
+    assert not validate_claims(answer.claims, answer.facts, answer.tool_results)
+
+
+def test_comparison_with_an_explicit_follow_up_uses_the_model_path():
+    assert direct_comparison("Compare C G Am vs C F G C in C major for a chorus.") is None
