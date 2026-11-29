@@ -27,10 +27,12 @@ export type CandidatePreview = {
   candidates: { chords: string[]; fact_ids: string[]; source_tool: string }[]
   fact_ids: string[]
 }
+export type AssistantClaim = AssistantResponse["claims"][number]
 export type AssistantStep = { node: string; status: "started" | "completed" }
 export type AssistantEvent =
   | { kind: "step"; value: AssistantStep }
   | { kind: "candidates"; value: CandidatePreview }
+  | { kind: "claim"; value: { index: number; claim: AssistantClaim } }
   | { kind: "partial"; value: string }
   | { kind: "final"; value: AssistantResponse }
 
@@ -62,6 +64,17 @@ function eventPayload(kind: string, value: unknown): AssistantEvent | null {
       throw new AssistantQueryError("The assistant sent invalid candidate data.")
     }
     return { kind: "candidates", value: value as CandidatePreview }
+  }
+  if (kind === "claim") {
+    // Each claim already passed the server's grounding validator before it was sent.
+    const strings = (items: unknown): items is string[] =>
+      Array.isArray(items) && items.every((item) => typeof item === "string" && item.length > 0)
+    if (typeof value.index !== "number" || !Number.isInteger(value.index) || value.index < 0 || value.index > 7 ||
+      typeof value.text !== "string" || !value.text || value.text.length > 500 ||
+      !strings(value.fact_ids) || !value.fact_ids.length || !strings(value.theory_labels)) {
+      throw new AssistantQueryError("The assistant sent an invalid explanation claim.")
+    }
+    return { kind: "claim", value: { index: value.index, claim: { text: value.text, fact_ids: value.fact_ids, theory_labels: value.theory_labels } } }
   }
   if (kind === "partial") {
     if (typeof value.text !== "string") throw new AssistantQueryError("The assistant sent invalid text.")

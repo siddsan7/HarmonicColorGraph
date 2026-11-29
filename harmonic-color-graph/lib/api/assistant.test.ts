@@ -97,3 +97,26 @@ it("rejects cross-query events and does not deliver buffered events after abort"
   await expect(queryAssistant("Recommend C G", (event) => { events.push(event); controller.abort() }, controller.signal)).rejects.toThrow("Aborted")
   expect(events.map((event) => event.kind)).toEqual(["candidates"])
 })
+
+it("delivers validated claims one at a time before the final result", async () => {
+  const frames = [
+    'event: claim\ndata: {"query_id":"q","index":0,"text":"First","fact_ids":["f:1"],"theory_labels":[]}\n\n',
+    'event: claim\ndata: {"query_id":"q","index":1,"text":"Second","fact_ids":["f:2"],"theory_labels":["authentic_cadence"]}\n\n',
+    'event: final\ndata: {"query_id":"q","response":{"route":"explain","message":"First Second","candidates":[],"claims":[]}}\n\n',
+  ]
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(frames.join(""))))
+  const events: AssistantEvent[] = []
+  await queryAssistant("Explain C G", (event) => events.push(event))
+  expect(events.map((event) => event.kind)).toEqual(["claim", "claim", "final"])
+  expect(events[1]).toEqual({ kind: "claim", value: { index: 1, claim: { text: "Second", fact_ids: ["f:2"], theory_labels: ["authentic_cadence"] } } })
+})
+
+it.each([
+  '{"query_id":"q","index":-1,"text":"x","fact_ids":["f"],"theory_labels":[]}',
+  '{"query_id":"q","index":0,"text":"x","fact_ids":[],"theory_labels":[]}',
+  '{"query_id":"q","index":0,"text":"","fact_ids":["f"],"theory_labels":[]}',
+  '{"query_id":"q","index":0,"text":"x","fact_ids":["f"]}',
+])("rejects a malformed claim event %s", async (data) => {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(`event: claim\ndata: ${data}\n\n`)))
+  await expect(queryAssistant("Explain C G", () => {})).rejects.toThrow("invalid explanation claim")
+})

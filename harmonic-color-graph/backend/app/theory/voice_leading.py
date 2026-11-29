@@ -215,20 +215,33 @@ def voice_lead(
         next_costs: list[tuple[int, int, int]] = []
         predecessors: list[int] = []
         for target in current:
-            scored = []
+            best: tuple[tuple[int, int, int], int] | None = None
+            target_notes = tuple(target)
             for i, source in enumerate(prev):
-                metrics = transition_metrics(source, target)
-                scored.append(
-                    (
-                        (
-                            costs[i][0] + metrics.total_motion,
-                            costs[i][1] + metrics.parallel_perfects,
-                            max(costs[i][2], metrics.max_voice_motion),
-                        ),
-                        i,
-                    )
+                # Generated upper voices are already in assignment order.
+                # Motion wins before either tie-break, so most pairs can
+                # skip the more expensive parallel-interval check.
+                motions = (
+                    abs(target[0] - source[0]),
+                    abs(target[1] - source[1]),
+                    abs(target[2] - source[2]),
+                    abs(target[3] - source[3]),
                 )
-            cost, index = min(scored)
+                total = costs[i][0] + sum(motions)
+                if best is not None and total > best[0][0]:
+                    continue
+                score = (
+                    (
+                        total,
+                        costs[i][1] + _parallel_perfects(tuple(source), target_notes),
+                        max(costs[i][2], max(motions)),
+                    ),
+                    i,
+                )
+                if best is None or score < best:
+                    best = score
+            assert best is not None
+            cost, index = best
             next_costs.append(cost)
             predecessors.append(index)
         costs = next_costs
