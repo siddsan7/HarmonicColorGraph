@@ -8,7 +8,7 @@ from app.ai.validators import validate_claims
 # Each phrase describes the measured change relative to the previous arrival.
 _COLOR_DIRECTIONS = {
     "darker_brighter": ("brightness", "darker", "brighter"),
-    "tense_relaxed": ("tension", "more tense", "less tense"),
+    "tense_relaxed": ("tension", "higher measured tension", "lower measured tension"),
     "simple_complex": ("complexity", "simpler", "more complex"),
     "resolved_open": ("resolution", "more settled", "more open"),
     "smooth": ("smoothness", "less smooth", "smoother"),
@@ -48,6 +48,9 @@ def suggestion_claim(state: AssistantState) -> Claim | None:
                     delta = -delta
                 if axes[axis] * delta > 0.01:
                     direction = positive if delta > 0 else negative
+                    if axis == "tense_relaxed":
+                        text = f"The move to {chord} has {direction} than the previous change."
+                        break
                     text = (
                         f"The color analysis rates the move to {chord} as {direction} "
                         "than the previous chord change."

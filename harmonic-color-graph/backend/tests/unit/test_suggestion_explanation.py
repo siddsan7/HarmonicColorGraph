@@ -13,7 +13,11 @@ GENERATE = "Generate a progression in C major"
 
 @pytest.mark.parametrize(
     ("query", "expected"),
-    [(RECOMMEND, "darker than the previous chord change"), (GENERATE, "authentic cadence")],
+    [
+        (RECOMMEND, "darker than the previous chord change"),
+        ("What comes next after Dm G C in C major if I want more tension?", "measured tension"),
+        (GENERATE, "authentic cadence"),
+    ],
 )
 @pytest.mark.parametrize("model_fails", [False, True])
 def test_opening_is_grounded_streamed_and_retained(query, expected, model_fails):
