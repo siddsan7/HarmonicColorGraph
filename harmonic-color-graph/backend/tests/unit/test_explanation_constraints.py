@@ -132,3 +132,8 @@ def test_hints_leave_repair_headroom(monkeypatch):
     monkeypatch.setattr(module, "MAIN_MAX_PROMPT_BYTES", hinted_bytes + REPAIR_HEADROOM_BYTES)
     assert not workflow._explain(state())["fallback"]
     assert "Validation hints" in prompts.pop()
+
+
+def test_relationship_span_code_has_specific_repair_advice():
+    advice = repair_advice(("claim:1:relationship_span",))
+    assert "chord indices" in advice and "claims array" not in advice

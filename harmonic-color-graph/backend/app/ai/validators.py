@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from app.ai.state import Claim, ExplanationDraft
-from app.ai.text import chord_mentions, figure_mentions
+from app.ai.text import CHORD_PATTERN, chord_mentions, figure_mentions
 from app.theory.language import lint_objective_emotion
 from app.theory.relationships_v2 import RULES
 
@@ -95,6 +95,102 @@ def _symbols(tool_results: Mapping[str, Any]) -> tuple[set[str], set[str]]:
     return chords, figures
 
 
+# Text between two chord names that makes them one stated move: "F to C",
+# "G → Am", "C – G", "C G". "X and Y" counts only when followed by a
+# shared-tone verb ("G and D7 keep..."), so lists and shared notes do not.
+_MOVE_GAP = re.compile(
+    r"\s*(?:(?:moves?|moving|goes|going|resolves?|resolving|leads?|leading)\s+)?"
+    r"(?:to|into|→|->)\s*|\s*[-–—]\s*|\s+|\s+and\s+",
+    re.IGNORECASE,
+)
+_AND_MOVE_TAIL = re.compile(
+    r"\s+(?:chords?\s+)?(?:share|shares|keep|keeps|retain|retains|have|has)\b",
+    re.IGNORECASE,
+)
+_NOTE = re.compile(r"[A-G](?:#|b)?")
+
+
+def _span_names(chord: Any) -> set[str]:
+    """Names a claim may use for one chord: its symbol, root or bass note."""
+    if isinstance(chord, str):
+        note = _NOTE.match(chord)
+        return {chord, *([note.group(0)] if note else [])}
+    if isinstance(chord, dict):
+        return {
+            chord[key] for key in ("raw_symbol", "root", "bass") if isinstance(chord.get(key), str)
+        }
+    return set()
+
+
+def _relationship_spans(tool_results: Mapping[str, Any]) -> dict[str, list[list[set[str]]]]:
+    """Map each relationship fact ID to the chord sequences its indices cover.
+
+    A fact can appear in several results (compare variants, generated paths),
+    so each occurrence is kept; a claim needs to match only one of them.
+    """
+    spans: dict[str, list[list[set[str]]]] = {}
+
+    def visit(value: Any) -> None:
+        if isinstance(value, dict):
+            chords = value.get("chords")
+            if isinstance(chords, list):
+                for key in ("facts", "relationships"):
+                    for fact in value.get(key) or []:
+                        start = fact.get("from_index") if isinstance(fact, dict) else None
+                        end = fact.get("to_index") if isinstance(fact, dict) else None
+                        if not (isinstance(start, int) and isinstance(end, int)):
+                            continue
+                        if not 0 <= start < end < len(chords):
+                            continue
+                        sequence = [_span_names(chord) for chord in chords[start : end + 1]]
+                        for fact_id in fact.get("fact_ids", []):
+                            spans.setdefault(fact_id, []).append(sequence)
+            for item in value.values():
+                visit(item)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+
+    visit(dict(tool_results))
+    return spans
+
+
+def _stated_moves(text: str) -> list[tuple[str, str, bool]]:
+    """Adjacent chord pairs the text presents as a move; True marks "X and Y"."""
+    matches = list(CHORD_PATTERN.finditer(text))
+    moves = []
+    for first, second in zip(matches, matches[1:], strict=False):
+        gap = text[first.end() : second.start()]
+        if not _MOVE_GAP.fullmatch(gap):
+            continue
+        unordered = bool(re.fullmatch(r"\s+and\s+", gap, re.IGNORECASE))
+        if unordered and not _AND_MOVE_TAIL.match(text, second.end()):
+            continue
+        moves.append((first.group(0), second.group(0), unordered))
+    return moves
+
+
+def _misattributed_relationship(claim: Claim, spans: Mapping[str, Any]) -> bool:
+    """True when a claim names chord moves but none is a move its relationship facts cover."""
+    sequences = [
+        sequence
+        for fact_id in claim.fact_ids
+        if fact_id.startswith("relationship:")
+        for sequence in spans.get(fact_id, [])
+    ]
+    moves = _stated_moves(claim.text)
+    if not sequences or not moves:
+        return False
+    for first, second, unordered in moves:
+        for sequence in sequences:
+            for left, right in zip(sequence, sequence[1:], strict=False):
+                if (first in left and second in right) or (
+                    unordered and second in left and first in right
+                ):
+                    return False
+    return True
+
+
 def _unsupported_theory_phrase(text: str) -> bool:
     if _SUSPICIOUS_LABEL.search(text):
         return True
@@ -148,6 +244,7 @@ def validate_claims(
 ) -> list[str]:
     """Return stable rule codes for any unsupported claim, without leaking prose."""
     allowed_chords, allowed_figures = _symbols(tool_results)
+    relationship_spans = _relationship_spans(tool_results)
     violations: list[str] = []
     for index, claim in enumerate(claims):
         prefix = f"claim:{index}:"
@@ -158,6 +255,8 @@ def validate_claims(
             violations.append(prefix + "chord_provenance")
         if figure_mentions(claim.text) - allowed_figures:
             violations.append(prefix + "figure_provenance")
+        if _misattributed_relationship(claim, relationship_spans):
+            violations.append(prefix + "relationship_span")
         if lint_objective_emotion(claim.text):
             violations.append(prefix + "objective_emotion")
         title_matches = [

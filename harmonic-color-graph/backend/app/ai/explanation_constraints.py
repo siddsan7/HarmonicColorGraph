@@ -24,6 +24,10 @@ _REPAIR_ADVICE = {
     "theory_registry": (
         "Use only registered theory IDs supported by relationship facts, or omit theory labels."
     ),
+    "relationship_span": (
+        "A relationship fact ID ends with the chord indices it covers. When a claim names a "
+        "chord move, name the chords at those indices of the same result, or omit the chord names."
+    ),
 }
 
 
