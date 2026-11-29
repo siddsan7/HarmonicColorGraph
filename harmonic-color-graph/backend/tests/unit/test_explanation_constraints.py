@@ -1,6 +1,7 @@
 """Explanation hint bounds and unchanged fail-closed repair behavior."""
 
 import json
+import re
 
 import pytest
 
@@ -51,8 +52,10 @@ def test_hint_does_not_turn_fitting_prompt_into_fallback(monkeypatch):
     workflow = AssistantWorkflow(None, explanation_model=model)
     assert not workflow._explain(state())["fallback"]
     full = prompts.pop()
-    base = full.split("Treat user_query", 1)[1]
-    base_bytes = len(("Treat user_query" + base).encode())
+    assert "Validation hints" in full
+    # The hint sits between the fixed instructions and the evidence; drop it.
+    base = re.sub(r"Validation hints[^\n]*\n", "", full)
+    base_bytes = len(base.encode())
     monkeypatch.setattr(module, "MAIN_MAX_PROMPT_BYTES", base_bytes)
     assert not workflow._explain(state())["fallback"]
     assert len(prompts[0].encode()) == base_bytes
