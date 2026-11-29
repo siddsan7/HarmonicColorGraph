@@ -216,3 +216,145 @@ the generator twice because the confirmed arguments differed. This extra
 work matters for production database load. The quality run cost $0.7500. The two
 implementation rounds and fresh serial control cost $4.08 in total.
 [Final F76 report](assistant-latency-2026-11-29/f76/parallel-lookup.md).
+
+## Grounded first explanation after suggestions
+
+On recommendations and generation, the explain node emits a cited opening
+from the first visible suggestion before calling the model. For recommendations,
+it uses a measured color change when it supports the requested direction, or
+describes the corpus support. For generation, it names a registered relationship
+from that progression. Each opening passes the same validator as model claims
+and stays first in the final answer, including after provider failure.
+
+The current-branch baseline (`5faa592`) and the corrected version
+(`d568478`) each completed the same 50 warm requests in the same order.
+Both used live models, local SQLite, and the seeded tools. Both sent 30
+suggestion previews. The control ran before the initial change, followed by
+a separate corrected run after review of the first results.
+
+| Client measurement | Control median / p95 | Opening claim median / p95 |
+|---|---:|---:|
+| Suggestions | 1.167 / 1.819 s | 1.200 / 1.762 s |
+| First explanation after suggestions | 2.034 / 6.535 s | 0.008 / 0.012 s |
+| Full answer | 4.305 / 7.614 s | 4.177 / 8.212 s |
+
+First explanation met the 1.5 s median and 3.0 s p95 targets.
+30 of 30 previews showed first text within 100 ms. The first pass had
+two slow responses for the same tension request. The validator flagged
+subjective wording, so the corrected version describes measured tension.
+Raw report labels are `first-explanation-control`, `first-explanation`, and
+`first-explanation-final`. Production timing remains unverified.
+
+Final live F76 passed 40/40 and matched the current branch and main on all ten
+scores. Standard F76 uses a fixture without recommendation transition facts.
+A separate audit with those facts enabled checked all 20 recommendation and
+generation inputs for opening content, stream order, cited candidate evidence,
+and agreement with the final answer. Backend, AI, and frontend gates passed.
+The two implementation rounds and the control cost $4.07 total.
+[Final F76 report](assistant-latency-2026-11-29/f76/first-explanation.md).
+
+## Direct parsing for explicit next-chord requests
+
+A local parser handles complete major-key requests with one supported color
+direction and a literal chord sequence. It uses the existing recommendation,
+validation and ranking tools. Other forms still use the intent model.
+The comparison excludes brightness increases, surprise increases and minor
+keys from local parsing after held-out checks found different model decisions.
+Generation also reuses the speculative search when only the confirmed path
+count changes, applying the same shortlist, diversity rules and warnings.
+The voice-leading search skips secondary costs when primary motion already
+loses. In 68 comparisons it returned exactly the baseline voicings.
+No prior model answer or suggestions are cached across requests.
+
+Each branch completed the same 50 warm requests in the same order. Both runs
+returned previews for the same 30 requests. The control used `6528275` and the
+updated version used `8aa6b85`. Of the 30 previews, 16 came from
+locally parsed requests. Measurements are local client events, with live
+models, seeded tools and SQLite.
+
+| Client measurement | Previous median / p95 | Direct parsing median / p95 |
+|---|---:|---:|
+| Suggestions | 1.039 / 1.769 s | 0.261 / 1.590 s |
+| First explanation after suggestions | 0.005 / 0.007 s | 0.012 / 0.027 s |
+| Full answer | 4.225 / 8.242 s | 4.034 / 8.102 s |
+
+An earlier parser-only run in the synced worktree missed both targets under
+host load. The integrated generation run without voice-leading pruning also
+missed p95 (4.513 s), with a 12.094 s first-byte stall in one sample. The
+control and final measurements ran in temporary worktrees
+outside that folder. Suggestions met the strict 1 s median and 2 s p95 targets. The control and
+final raw reports use labels `fast-suggestions-control` and
+`fast-suggestions-voicing`. Coverage and latency with production traffic and
+its database remain unmeasured.
+
+The tool-backed response matched for 18 eligible intent samples across two
+model passes on the benchmark. Ranked candidates, scores and citations
+matched on 15 eligible held-out prompts. The live 40-case F76 evaluation
+matched all ten scores on the previous branch and main. The local runs cost
+$6.54 total. [Final F76 report](assistant-latency-2026-11-29/f76/fast-suggestions.md).
+
+## Full-answer latency
+
+With `HCG_LLM_FAST_EXPLANATION=true` and Haiku 5.5 configured, the
+assistant uses Haiku to draft the explanation. It keeps one attempt with
+the configured explanation model if the draft provides no valid claim
+or the draft provider fails. Both models use the same claim validator.
+Plain comparisons of two literal chord sequences can answer directly from
+both analyses when each has a registered, validated observation. A plain
+four-chord generation request can finish from two distinct validated
+relationships in its suggestion. Plain next-chord requests can finish
+from a measured fit and a corpus observation when the confirmed top
+recommendation supports both. The confirmed intent still controls recommendations and their ranking.
+
+The previous branch (`208e7a1`, Sonnet 5.5 for explanations) and the final
+candidate (`5778f49`, Haiku 5.5 draft with Sonnet 5.5 repair) completed the
+same 50 warm requests and returned suggestions for the same 30. The runs
+used the live models, the same local seeded fixture and SQLite, in separate
+temporary worktrees. Raw report labels are `fast-suggestions-voicing` and
+`full-verified`.
+
+| Client measurement | Previous median / p95 | Draft and repair median / p95 |
+|---|---:|---:|
+| Suggestions | 0.261 / 1.590 s | 0.255 / 1.785 s |
+| First explanation after suggestions | 0.012 / 0.027 s | 0.007 / 0.021 s |
+| Full answer | 4.034 / 8.102 s | 2.376 / 4.198 s |
+
+All targets passed. Each plain comparison returned two cited claims.
+Latency-run fallbacks were 3 on the previous branch and
+2 on the final branch, including two clarifications in each.
+The intermediate comparison build had one slow, grounded generation fallback
+at 9.442 s. The final build answers that plain request from two distinct
+registered relationships. The following build missed full-answer p95 at
+5.108 s before plain recommendations received the same evidence-backed path.
+Production and browser-rendered timing remain unmeasured.
+
+Haiku alone matched the standard quality scores but left two non-clarification
+cases without claims in its F76 run. The integrated path retains a second
+model and adds guidance to ground each named relationship in the exact move.
+Plain comparisons use evidence for both sides. When both models fail and no
+cited opening exists, recommendation and similarity responses can retain an
+observation from the input analysis. The final live F76 run matched all ten
+scores on the previous branch and main. Every non-clarification request had
+at least one validated claim. One explanation fell back to five registered
+relationship claims when its model drafts failed validation. The experiments
+cost $0.98 total.
+[Final F76 report](assistant-latency-2026-11-29/f76/full-answer.md).
+
+### Integrated release verification
+
+The reviewed stack at `6d292d3` was tested with main at `cace5a3`, live
+Haiku 5.5 drafts, Sonnet 5.5 for repair, and the same seeded local service.
+
+| Client measurement | Median | p95 |
+|---|---:|---:|
+| Suggestions (30 previews) | 0.072 s | 1.624 s |
+| First explanation after suggestions (30 previews) | 0.004 s | 0.007 s |
+| Full answer (50 requests) | 2.268 s | 3.988 s |
+
+All 50 warm requests completed and all five latency targets passed. F76
+passed 40/40, matched all ten scores on main, and supplied a validated claim
+for every non-clarification case. The two clarifications were the only
+fallbacks. A separate audit with transition facts enabled checked all 12
+recommendations and 8 generations for stream order and cited evidence,
+including 7 citations backed by measured changes. The live runs cost $0.098
+in total. Browser and production database timing remain unmeasured.
