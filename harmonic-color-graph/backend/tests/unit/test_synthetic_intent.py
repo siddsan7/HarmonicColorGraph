@@ -110,3 +110,21 @@ def test_generation_stops_before_exceeding_cap(tmp_path):
 def test_prompt_and_normalize():
     assert normalize("  Next chord: C#m, F#!") == "next chord c#m f#"
     assert "Write exactly 5 cases." in build_prompt(5, "{}", [])
+
+
+def test_billed_tokens_include_every_fallback_attempt():
+    from types import SimpleNamespace
+
+    from tests.eval.synthetic_intent import billed_tokens
+
+    plain = SimpleNamespace(input_tokens=100, output_tokens=50, iterations=None)
+    assert billed_tokens(plain) == (100, 50)
+    rescued = SimpleNamespace(
+        input_tokens=100,
+        output_tokens=50,
+        iterations=[
+            SimpleNamespace(input_tokens=100, output_tokens=900, cache_read_input_tokens=10),
+            SimpleNamespace(input_tokens=100, output_tokens=50, cache_creation_input_tokens=None),
+        ],
+    )
+    assert billed_tokens(rescued) == (210, 950)

@@ -32,8 +32,8 @@ RATES = {
 }
 BATCH_DISCOUNT = Decimal("0.5")
 MAX_TOKENS = 4000
-# Conservative: JSON evidence averages more than two characters per token.
-CHARS_PER_TOKEN_FLOOR = 2
+# Worst case: number-heavy JSON evidence can approach one token per character.
+CHARS_PER_TOKEN_FLOOR = 1
 VERDICTS = ("supported", "partially_supported", "unsupported")
 SYSTEM = (
     "You check whether claims made by a music-theory assistant are supported by the "
@@ -117,23 +117,14 @@ def submit(args: argparse.Namespace, client: Any | None = None) -> dict[str, Any
         raise ValueError(f"Estimated bound ${bound} exceeds cap ${args.max_cost_usd}")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     state_path = args.output_dir / "batch_state.json"
-    if state_path.exists():
+    if state_path.exists() and json.loads(state_path.read_text(encoding="utf-8")).get("batch_id"):
         raise ValueError("A batch was already submitted here; collect it or use a new directory")
     if client is None:
         import anthropic
 
         client = anthropic.Anthropic()
-    batch = client.messages.batches.create(
-        requests=[
-            {
-                "custom_id": custom_id(index),
-                "params": request_params(sample, args.model, args.effort),
-            }
-            for index, sample in enumerate(samples)
-        ]
-    )
-    state = {
-        "batch_id": batch.id,
+    state: dict[str, Any] = {
+        "batch_id": None,
         "model": args.model,
         "effort": args.effort,
         "submitted_at": datetime.now(UTC).isoformat(),
@@ -151,6 +142,19 @@ def submit(args: argparse.Namespace, client: Any | None = None) -> dict[str, Any
             for index, sample in enumerate(samples)
         ],
     }
+    # Written before submission, so a later write failure cannot orphan a paid batch.
+    state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    batch = client.messages.batches.create(
+        requests=[
+            {
+                "custom_id": custom_id(index),
+                "params": request_params(sample, args.model, args.effort),
+            }
+            for index, sample in enumerate(samples)
+        ]
+    )
+    print(f"Created batch {batch.id}")
+    state["batch_id"] = batch.id
     state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     print(f"Submitted batch {batch.id}: {len(samples)} requests; bound ${bound}")
     return state

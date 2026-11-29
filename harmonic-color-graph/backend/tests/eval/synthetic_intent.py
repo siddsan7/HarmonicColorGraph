@@ -142,13 +142,29 @@ def _claude_call() -> Call:
             messages=[{"role": "user", "content": prompt}],
         ) as stream:
             message = stream.get_final_message()
-        usage = message.usage
+        tokens_in, tokens_out = billed_tokens(message.usage)
         if message.stop_reason in ("refusal", "max_tokens"):
-            return [], usage.input_tokens, usage.output_tokens
+            return [], tokens_in, tokens_out
         text = next((block.text for block in message.content if block.type == "text"), "")
-        return json.loads(text)["cases"], usage.input_tokens, usage.output_tokens
+        return json.loads(text)["cases"], tokens_in, tokens_out
 
     return call
+
+
+def billed_tokens(usage: Any) -> tuple[int, int]:
+    """Tokens for every billed attempt: with a fallback, top-level usage covers only
+    the attempt that produced the message, and `usage.iterations` lists them all."""
+    iterations = getattr(usage, "iterations", None) or []
+    if not iterations:
+        return usage.input_tokens, usage.output_tokens
+    tokens_in = sum(
+        (getattr(item, "input_tokens", 0) or 0)
+        + (getattr(item, "cache_creation_input_tokens", 0) or 0)
+        + (getattr(item, "cache_read_input_tokens", 0) or 0)
+        for item in iterations
+    )
+    tokens_out = sum(getattr(item, "output_tokens", 0) or 0 for item in iterations)
+    return tokens_in, tokens_out
 
 
 def call_bound(prompt: str) -> Decimal:

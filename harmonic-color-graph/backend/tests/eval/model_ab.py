@@ -119,7 +119,9 @@ def compare(
     max_cost_usd: Decimal,
     run_case: RunCase,
     bounds: dict[str, Decimal] | None = None,
+    on_row: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
+    """`on_row(arm, row)` runs after every paid case, so callers can persist as they go."""
     if len(arms) < 2 or len({arm.name for arm in arms}) != len(arms):
         raise ValueError("Need at least two uniquely named arms")
     if repeats < 1 or max_cost_usd <= 0:
@@ -145,6 +147,8 @@ def compare(
                 row.update(repeat=repeat, order_position=position)
                 rows[arm.name][repeat].append(row)
                 reports.setdefault(arm.name, report)
+                if on_row is not None:
+                    on_row(arm.name, row)
         if stopped_reason != "complete":
             break
     arms_out = {}
@@ -307,24 +311,39 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit("ANTHROPIC_API_KEY is required for a live comparison")
     samples: list[dict[str, Any]] | None = [] if args.judge_samples else None
     cases = select_cases(load_cases(args.corpus), args.cases)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    # Per-case ledgers are written as each paid case finishes, so a crash or
+    # timeout keeps everything already spent. Generated text stays in the
+    # local judge file; committed reports hold scores only.
+    ledger_path = args.output_dir / "cases.jsonl"
+    samples_path = args.output_dir / "judge_samples.jsonl"
+    for path in (ledger_path, samples_path):
+        path.unlink(missing_ok=True)
+    written = 0
+
+    def persist(arm: str, row: dict[str, Any]) -> None:
+        nonlocal written
+        with ledger_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"arm": arm, **row}, default=str) + "\n")
+        if samples is not None and len(samples) > written:
+            with samples_path.open("a", encoding="utf-8") as stream:
+                for sample in samples[written:]:
+                    stream.write(json.dumps(sample, ensure_ascii=False) + "\n")
+            written = len(samples)
+
     report = compare(
         cases=cases,
         arms=args.arm,
         repeats=args.repeats,
         max_cost_usd=args.max_cost_usd,
         run_case=_live_case(args.fixture, samples),
+        on_row=persist,
     )
     report["data_source"] = "seeded_fixture" if args.fixture else "database"
-    args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / "model_ab.json").write_text(
         json.dumps(report, indent=2, default=str) + "\n", encoding="utf-8"
     )
     (args.output_dir / "model_ab.md").write_text(render_markdown(report), encoding="utf-8")
-    if samples is not None:
-        # Generated text stays in this local file; committed reports hold scores only.
-        with (args.output_dir / "judge_samples.jsonl").open("w", encoding="utf-8") as stream:
-            for sample in samples:
-                stream.write(json.dumps(sample, ensure_ascii=False) + "\n")
     print(
         f"Model comparison: ${report['accounted_cost_usd']} accounted; "
         f"stop={report['stopped_reason']}; output {args.output_dir}"

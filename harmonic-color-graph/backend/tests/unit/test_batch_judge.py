@@ -125,3 +125,25 @@ def test_submit_then_collect_reports_counts_only(tmp_path):
 
 def test_cost_bound_grows_with_samples():
     assert cost_bound([SAMPLE, SAMPLE], "claude-opus-5-5") > cost_bound([SAMPLE], "claude-opus-5-5")
+
+
+def test_failed_submission_leaves_a_retryable_pending_state(tmp_path):
+    out = tmp_path / "out"
+    args = Namespace(
+        samples=_samples(tmp_path),
+        output_dir=out,
+        max_cost_usd=Decimal("5"),
+        model="claude-opus-5-5",
+        effort="high",
+    )
+    broken = _client()
+
+    def fail(requests):
+        raise ConnectionError("network down")
+
+    broken.messages.batches.create = fail
+    with pytest.raises(ConnectionError):
+        submit(args, broken)
+    pending = json.loads((out / "batch_state.json").read_text(encoding="utf-8"))
+    assert pending["batch_id"] is None and len(pending["samples"]) == 2
+    assert submit(args, _client())["batch_id"] == "batch_1"

@@ -111,3 +111,46 @@ def test_select_cases_keeps_requested_order_and_rejects_unknown_ids():
     assert select_cases(CASES, None) == CASES
     with pytest.raises(SystemExit, match="Unknown case IDs: nope"):
         select_cases(CASES, "c1,nope")
+
+
+def test_main_persists_each_case_before_a_crash(monkeypatch, tmp_path):
+    import json
+
+    import tests.eval.model_ab as model_ab
+
+    rows = []
+
+    def live_case(fixture, samples):
+        fake = _fake([])
+
+        def run_case(case, cap, arm, repeat):
+            if len(rows) == 3:
+                raise RuntimeError("simulated crash after three paid cases")
+            rows.append(case["id"])
+            samples.append({"id": case["id"], "arm": arm, "repeat": repeat})
+            return fake(case, cap, arm, repeat)
+
+        return run_case
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "unit-test-placeholder")
+    monkeypatch.setattr(model_ab, "_live_case", live_case)
+    monkeypatch.setattr(model_ab, "arm_bound", lambda arm: Decimal("0.1"))
+    monkeypatch.setattr(model_ab, "load_cases", lambda corpus: CASES)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        model_ab.main(
+            [
+                "--arm",
+                "a=fast-a,main-a",
+                "--arm",
+                "b=fast-b,main-b",
+                "--max-cost-usd",
+                "5",
+                "--judge-samples",
+                "--output-dir",
+                str(tmp_path),
+            ]
+        )
+    ledger = (tmp_path / "cases.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["arm"] for line in ledger] == ["a", "b", "b"]
+    assert len((tmp_path / "judge_samples.jsonl").read_text(encoding="utf-8").splitlines()) == 3
+    assert not (tmp_path / "model_ab.json").exists()
