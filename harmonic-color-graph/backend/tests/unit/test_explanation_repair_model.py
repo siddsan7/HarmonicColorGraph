@@ -82,7 +82,29 @@ def test_reservation_covers_fast_attempt_at_custom_rates(monkeypatch):
     monkeypatch.setenv("HCG_LLM_FAST_EXPLANATION", "true")
 
     # One intent call, one fast draft, and one main-model repair.
-    assert request_cost_bound() >= Decimal("2.6664")
+    # The three calls have distinct input/output bounds. Include 1-hour writes.
+    assert request_cost_bound() == Decimal("5.2304")
+
+
+@pytest.mark.parametrize(
+    ("fast_explanation", "expected"),
+    [("false", "1.31048"), ("true", "1.03024")],
+)
+def test_reservation_covers_mixed_cache_writes_and_missing_usage(
+    monkeypatch, fast_explanation, expected
+):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    monkeypatch.setenv("HCG_LLM_FAST_MODEL", "claude-haiku-5-5")
+    monkeypatch.setenv("HCG_LLM_MODEL", "claude-sonnet-5-5")
+    monkeypatch.setenv("HCG_LLM_FAST_EXPLANATION", fast_explanation)
+    for prefix, input_rate, output_rate in (
+        ("HCG_LLM_FAST", "0.10", "0.50"),
+        ("HCG_LLM", "2", "10"),
+    ):
+        monkeypatch.setenv(f"{prefix}_INPUT_USD_PER_MTOK", input_rate)
+        monkeypatch.setenv(f"{prefix}_OUTPUT_USD_PER_MTOK", output_rate)
+
+    assert request_cost_bound() == Decimal(expected)
 
 
 def test_plain_comparison_answers_both_sides_with_their_own_evidence():
