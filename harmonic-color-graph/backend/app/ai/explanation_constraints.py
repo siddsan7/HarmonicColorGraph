@@ -152,5 +152,11 @@ def repair_advice(
     rules = {code.rsplit(":", 1)[-1] for code in codes}
     advice = [_REPAIR_ADVICE[rule] for rule in _REPAIR_ADVICE if rule in rules]
     if "song_provenance" in rules:
-        advice.append(song_reference_hints(facts or {}, tool_results or {}))
+        if any(fact_id.startswith("example:") for fact_id in facts or {}):
+            advice.append(song_reference_hints(facts or {}, tool_results or {}))
+        else:
+            advice.append(
+                "No example facts are available. Keep the claim about the musical evidence "
+                "and omit any mention of songs, tracks, artists, albums or recordings."
+            )
     return " ".join(advice) or "Return an object with a claims array matching the required schema."

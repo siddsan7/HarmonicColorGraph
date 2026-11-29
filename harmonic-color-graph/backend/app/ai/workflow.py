@@ -112,6 +112,28 @@ _EXPANDED_EXPLANATION_INSTRUCTIONS = EXPLANATION_INSTRUCTIONS.replace(
 )
 
 
+_DRAFT_ROUTE_GUIDANCE = {
+    "recommend": (
+        "Explain how the top suggestion addresses the requested change when its own facts "
+        "support that reason. Otherwise describe the limit of the evidence."
+    ),
+    "similar": (
+        "Distinguish retrieved neighbors from the input progression. "
+        "Explain what can be compared using the available facts."
+    ),
+    "compare": (
+        "Address both progressions. Give one concrete difference and cite facts "
+        "from both, or give one grounded observation for each progression."
+    ),
+    "generate": "Explain how a suggested progression addresses the request using its own facts.",
+}
+_DRAFT_RELATIONSHIP_GUIDANCE = (
+    "For each named relationship, describe only the chord move at the cited fact's indices "
+    "in that tool result. Read the fact's relationship ID and explanation before naming it. "
+    "Nearby moves can have different relationships."
+)
+
+
 def _cached_prompt(prompt: str, prefix: str) -> str | list[Any]:
     """Send a prompt's fixed instructions as a cache-marked system block.
 
@@ -1177,12 +1199,19 @@ class AssistantWorkflow:
             if prompt_bytes > MAIN_MAX_PROMPT_BYTES:
                 prefix = EXPLANATION_INSTRUCTIONS
                 prompt_bytes = len((prefix + evidence).encode("utf-8"))
+            hint_budget = MAIN_MAX_PROMPT_BYTES - prompt_bytes - REPAIR_HEADROOM_BYTES
+            guidance = ""
+            if self.explanation_repair_model is not None:
+                route_guidance = _DRAFT_ROUTE_GUIDANCE.get(route, "")
+                guidance = f"{_DRAFT_RELATIONSHIP_GUIDANCE} {route_guidance}\n"
+                if len(guidance.encode("utf-8")) > hint_budget:
+                    guidance = ""
             hints = explanation_hints(
                 facts,
                 state.get("tool_results", {}),
-                max_bytes=MAIN_MAX_PROMPT_BYTES - prompt_bytes - REPAIR_HEADROOM_BYTES,
+                max_bytes=hint_budget - len(guidance.encode("utf-8")),
             )
-            prompt = prefix + hints + evidence
+            prompt = prefix + guidance + hints + evidence
             for attempt in range(MAIN_MAX_CALLS):
                 if len(prompt.encode("utf-8")) > MAIN_MAX_PROMPT_BYTES:
                     # Appending a repair cannot make an oversized prompt fit.

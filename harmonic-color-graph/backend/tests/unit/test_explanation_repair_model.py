@@ -2,6 +2,7 @@
 
 import pytest
 
+from app.ai.explanation_constraints import repair_advice
 from app.ai.workflow import AssistantWorkflow
 from tests.eval.fixtures import seeded_tools
 
@@ -56,3 +57,10 @@ def test_valid_stream_is_retained_without_second_model():
     events = list(workflow.stream(QUERY))
     assert [payload["text"] for event, payload in events if event == "claim"] == [VALID["text"]]
     assert events[-1][1]["response"]["claims"] == [VALID]
+
+
+def test_provenance_repair_guides_the_model_to_an_alternate_wording():
+    advice = repair_advice(("claim:0:chord_provenance", "claim:0:song_provenance"))
+    assert "chord positions or harmonic roles" in advice
+    assert "No example facts are available" in advice
+    assert "omit any mention of songs" in advice
