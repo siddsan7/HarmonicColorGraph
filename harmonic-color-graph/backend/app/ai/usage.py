@@ -51,6 +51,13 @@ def configured_rates(model: str, prefix: str) -> tuple[Decimal, Decimal]:
     return rates
 
 
+def fast_explanation_enabled(fast_name: str) -> bool:
+    return (
+        fast_name == "claude-haiku-5-5"
+        and os.getenv("HCG_LLM_FAST_EXPLANATION", "").strip().lower() == "true"
+    )
+
+
 def request_cost_bound() -> Decimal:
     """Conservative maximum for the bounded one-fast, two-main call workflow."""
     if not os.getenv("ANTHROPIC_API_KEY"):
@@ -59,14 +66,19 @@ def request_cost_bound() -> Decimal:
     main_name = os.getenv("HCG_LLM_MODEL", "claude-sonnet-5")
     fast_in, fast_out = configured_rates(fast_name, "HCG_LLM_FAST")
     main_in, main_out = configured_rates(main_name, "HCG_LLM")
+    main_call = (MAIN_MAX_PROMPT_BYTES + PROTOCOL_OVERHEAD_TOKENS) * main_in
+    main_call += MAIN_MAX_OUTPUT_TOKENS * main_out
+    draft_call = main_call
+    if fast_explanation_enabled(fast_name):
+        draft_call = (MAIN_MAX_PROMPT_BYTES + PROTOCOL_OVERHEAD_TOKENS) * fast_in
+        draft_call += MAIN_MAX_OUTPUT_TOKENS * fast_out
+        # Partial streams and retries are still charged. Allow all reserved
+        # explanation calls to be priced at the higher configured rate.
+        draft_call = max(draft_call, main_call)
     tokens = (
         (FAST_MAX_PROMPT_BYTES + PROTOCOL_OVERHEAD_TOKENS) * fast_in
         + FAST_MAX_OUTPUT_TOKENS * fast_out
-        + MAIN_MAX_CALLS
-        * (
-            (MAIN_MAX_PROMPT_BYTES + PROTOCOL_OVERHEAD_TOKENS) * main_in
-            + MAIN_MAX_OUTPUT_TOKENS * main_out
-        )
+        + MAIN_MAX_CALLS * draft_call
     )
     metered = (tokens / 1_000_000).quantize(Decimal("0.00000001"), rounding=ROUND_UP)
     missing_usage = MISSING_USAGE_CHARGE_USD * (1 + MAIN_MAX_CALLS)

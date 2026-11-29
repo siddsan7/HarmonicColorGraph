@@ -31,7 +31,11 @@ class RequestDiagnostics:
         self.first_result_ms: float | None = None
 
     def attach(self, workflow: Any) -> None:
-        for attr, stage in (("intent_model", "intent"), ("explanation_model", "explanation")):
+        for attr, stage in (
+            ("intent_model", "intent"),
+            ("explanation_model", "explanation"),
+            ("explanation_repair_model", "explanation"),
+        ):
             model = getattr(workflow, attr, None)
             if model is not None:
                 setattr(workflow, attr, self._model(model, stage))

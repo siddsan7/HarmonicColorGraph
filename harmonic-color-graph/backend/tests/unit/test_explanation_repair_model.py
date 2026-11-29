@@ -1,0 +1,58 @@
+"""Preserve grounded answers when a faster explanation draft fails."""
+
+import pytest
+
+from app.ai.workflow import AssistantWorkflow
+from tests.eval.fixtures import seeded_tools
+
+QUERY = "Explain G C in C major and cite the cadence."
+VALID = {
+    "text": "The dominant moves to the tonic in an authentic cadence.",
+    "fact_ids": ["relationship:authentic:0:1"],
+    "theory_labels": ["authentic"],
+}
+
+
+@pytest.mark.parametrize("provider_error", [False, True])
+def test_invalid_or_failed_draft_uses_main_model_once(provider_error):
+    calls = []
+
+    def draft(prompt):
+        calls.append("draft")
+        if provider_error:
+            raise TimeoutError()
+        return {"claims": [{**VALID, "fact_ids": ["invented"]}]}
+
+    def repair(prompt):
+        calls.append("main")
+        if not provider_error:
+            assert "fact_coverage" in prompt
+        return {"claims": [VALID]}
+
+    workflow = AssistantWorkflow(
+        seeded_tools(), explanation_model=draft, explanation_repair_model=repair
+    )
+    events = list(workflow.stream(QUERY))
+
+    assert calls == ["draft", "main"]
+    assert [payload["text"] for event, payload in events if event == "claim"] == [VALID["text"]]
+    response = events[-1][1]["response"]
+    assert response["claims"] == [VALID]
+    assert response["fallback"] is False
+
+
+def test_valid_stream_is_retained_without_second_model():
+    class Draft:
+        def stream(self, prompt):
+            yield VALID
+            raise TimeoutError()
+
+    def repair(prompt):
+        pytest.fail("An already streamed valid claim must not trigger a second model.")
+
+    workflow = AssistantWorkflow(
+        seeded_tools(), explanation_model=Draft(), explanation_repair_model=repair
+    )
+    events = list(workflow.stream(QUERY))
+    assert [payload["text"] for event, payload in events if event == "claim"] == [VALID["text"]]
+    assert events[-1][1]["response"]["claims"] == [VALID]

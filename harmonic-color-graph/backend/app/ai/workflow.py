@@ -49,6 +49,7 @@ from app.ai.usage import (
     MAIN_MAX_PROMPT_BYTES,
     UsageMeter,
     configured_rates,
+    fast_explanation_enabled,
 )
 from app.ai.validators import ClaimValidationError, validate_claims
 from app.core import telemetry
@@ -478,20 +479,30 @@ def _llm_calls(
         whole.stream = stream  # type: ignore[attr-defined]
         return whole
 
-    return (
-        tracked(
-            fast,
-            ParsedIntent,
-            fast_name,
-            "HCG_LLM_FAST",
-            INTENT_INSTRUCTIONS,
-            method=_structured_method(fast_name, fast_options),
-        ),
-        # Native schema-constrained generation keeps nested claims as arrays.
-        # Ordinary forced tool calling repeatedly returned invalid containers.
-        # Local schema and provenance validation still run on every claim.
-        streamed_claims(main, main_name, "HCG_LLM"),
+    intent = tracked(
+        fast,
+        ParsedIntent,
+        fast_name,
+        "HCG_LLM_FAST",
+        INTENT_INSTRUCTIONS,
+        method=_structured_method(fast_name, fast_options),
     )
+    # Native JSON schema keeps nested claims as arrays. The workflow still
+    # validates each claim and bounds the number of attempts.
+    explanation = streamed_claims(main, main_name, "HCG_LLM")
+    if fast_explanation_enabled(fast_name):
+        draft = ChatAnthropic(
+            model=fast_name,
+            max_tokens=MAIN_MAX_OUTPUT_TOKENS,
+            default_request_timeout=8,
+            max_retries=0,
+            thinking={"type": "disabled"},
+        )
+        draft_call = streamed_claims(draft, fast_name, "HCG_LLM_FAST")
+        draft_call.repair = explanation  # type: ignore[attr-defined]
+        explanation = draft_call
+
+    return intent, explanation
 
 
 def _kept_claims(
@@ -583,6 +594,7 @@ class AssistantWorkflow:
         *,
         intent_model: StructuredCall | None = None,
         explanation_model: StructuredCall | None = None,
+        explanation_repair_model: StructuredCall | None = None,
         lookup_scope: Callable[[], AbstractContextManager[HarmonicTools]] | None = None,
         parse_direct_recommendations: bool = False,
     ) -> None:
@@ -591,6 +603,7 @@ class AssistantWorkflow:
         self.tools = tools
         self.intent_model = intent_model
         self.explanation_model = explanation_model
+        self.explanation_repair_model = explanation_repair_model
         builder = StateGraph(AssistantState)
         nodes = {
             "intent_parser": self._intent_parser,
@@ -663,6 +676,7 @@ class AssistantWorkflow:
             tools,
             intent_model=intent,
             explanation_model=explanation,
+            explanation_repair_model=getattr(explanation, "repair", None),
             lookup_scope=lookup_scope,
             parse_direct_recommendations=True,
         )
@@ -1078,6 +1092,7 @@ class AssistantWorkflow:
 
     def _valid_claims(
         self,
+        model: StructuredCall,
         prompt: str,
         facts: dict[str, Any],
         tool_results: dict[str, Any],
@@ -1090,12 +1105,9 @@ class AssistantWorkflow:
         `accepted` and `dropped` are filled in place, so a caller still has the
         claims already published when the model call fails part-way.
         """
-        assert self.explanation_model is not None
-        stream = getattr(self.explanation_model, "stream", None)
+        stream = getattr(model, "stream", None)
         if stream is None:
-            raw_claims: Iterator[Any] = iter(
-                ExplanationDraft.model_validate(self.explanation_model(prompt)).claims
-            )
+            raw_claims: Iterator[Any] = iter(ExplanationDraft.model_validate(model(prompt)).claims)
         else:
             raw_claims = stream(prompt)
         publish = _stream_writer()
@@ -1187,8 +1199,17 @@ class AssistantWorkflow:
                     _kept_claims, state, lifecycle, attempt, accepted, dropped, opening=opening
                 )
                 try:
+                    model = (
+                        self.explanation_repair_model if attempt else None
+                    ) or self.explanation_model
                     self._valid_claims(
-                        prompt, facts, state.get("tool_results", {}), accepted, dropped, opening
+                        model,
+                        prompt,
+                        facts,
+                        state.get("tool_results", {}),
+                        accepted,
+                        dropped,
+                        opening,
                     )
                     if not accepted:
                         raise ClaimValidationError(dropped or ["claims:none_valid"])
@@ -1234,6 +1255,8 @@ class AssistantWorkflow:
                     error_code = f"explanation_model_failed:{type(exc).__name__}"
                     fallback_kind = "provider_error"
                     lifecycle("provider_error")
+                    if not attempt and self.explanation_repair_model is not None:
+                        continue
                     break
         lifecycle("terminal_fallback", fallback_kind)
         count = len(state.get("validated_candidates", []))
