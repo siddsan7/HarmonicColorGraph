@@ -109,3 +109,23 @@ def test_plain_comparison_answers_both_sides_with_their_own_evidence():
 
 def test_comparison_with_an_explicit_follow_up_uses_the_model_path():
     assert direct_comparison("Compare C G Am vs C F G C in C major for a chorus.") is None
+
+
+def test_plain_generation_explains_the_validated_suggestion_with_two_distinct_facts():
+    def unexpected_model(prompt):
+        pytest.fail("The generated progression has enough evidence for a plain request.")
+
+    workflow = AssistantWorkflow(
+        seeded_tools(transition_facts=True),
+        explanation_model=unexpected_model,
+        explanation_repair_model=unexpected_model,
+    )
+    events = list(workflow.stream("Make a four-chord sequence in E minor."))
+    preview = next(item for event, item in events if event == "candidates")
+    claims = [item for event, item in events if event == "claim"]
+    answer = events[-1][1]["response"]
+    assert answer["fallback"] is False
+    assert len(claims) == 2
+    assert claims[0]["theory_labels"] != claims[1]["theory_labels"]
+    assert all(set(c["fact_ids"]) <= set(preview["candidates"][0]["fact_ids"]) for c in claims)
+    assert [c["text"] for c in claims] == [c["text"] for c in answer["claims"]]

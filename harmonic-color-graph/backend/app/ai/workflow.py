@@ -43,7 +43,11 @@ from app.ai.state import (
     ParsedIntent,
     Route,
 )
-from app.ai.suggestion_explanation import comparison_claims, suggestion_claim
+from app.ai.suggestion_explanation import (
+    comparison_claims,
+    plain_generation_claims,
+    suggestion_claim,
+)
 from app.ai.text import extract_chords
 from app.ai.tools import HarmonicTools, ToolError
 from app.ai.usage import (
@@ -1183,8 +1187,12 @@ class AssistantWorkflow:
             claims = comparison_claims(state)
             if claims:
                 return {"explanation": ExplanationDraft(claims=claims), "fallback": False}
-        lifecycle("started")
         opening = suggestion_claim(state)
+        if self.explanation_repair_model is not None:
+            claims = plain_generation_claims(state, opening)
+            if claims:
+                return {"explanation": ExplanationDraft(claims=claims), "fallback": False}
+        lifecycle("started")
         if opening is not None:
             _stream_writer()(("claim", opening))
         fallback_kind = "no_model" if self.explanation_model is None else "no_facts"

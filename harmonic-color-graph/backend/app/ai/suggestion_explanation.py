@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from app.ai.state import AssistantState, Claim
+import re
+from typing import Any
+
+from app.ai.state import AssistantCandidate, AssistantState, Claim
 from app.ai.validators import validate_claims
 
 # Each phrase describes the measured change relative to the previous arrival.
@@ -15,13 +18,34 @@ _COLOR_DIRECTIONS = {
 }
 
 
-def suggestion_claim(state: AssistantState) -> Claim | None:
-    if state["route"] not in {"recommend", "generate"}:
-        return None
-    top = next(
+_PLAIN_GENERATION = re.compile(
+    r"(?i:(?:generate|create|make|write|compose) a (?:four|4)[ -]chord "
+    r"(?:progression|sequence) in) (?P<tonic>[A-G][#b]?) (?P<mode>(?i:major|minor))[.!?]?",
+    re.ASCII,
+)
+
+
+def _visible_suggestion(state: AssistantState) -> AssistantCandidate | None:
+    return next(
         (item for item in state.get("validated_candidates", []) if 1 <= len(item.fact_ids) <= 64),
         None,
     )
+
+
+def _named_relationship(fact: dict[str, Any], move: str) -> Claim:
+    label = fact["name"]
+    article = "an" if label[0].lower() in "aeiou" else "a"
+    return Claim(
+        text=f"{move} shows {article} {label}. {fact['short_explanation']}",
+        fact_ids=fact["fact_ids"],
+        theory_labels=[fact["id"]],
+    )
+
+
+def suggestion_claim(state: AssistantState) -> Claim | None:
+    if state["route"] not in {"recommend", "generate"}:
+        return None
+    top = _visible_suggestion(state)
     if top is None:
         return None
     results = state.get("tool_results", {})
@@ -101,15 +125,8 @@ def comparison_claims(state: AssistantState) -> list[Claim]:
         for fact in relationships:
             start = chords[fact["from_index"]]["raw_symbol"]
             end = chords[fact["to_index"]]["raw_symbol"]
-            label = fact["name"]
-            article = "an" if label[0].lower() in "aeiou" else "a"
-            claim = Claim(
-                text=(
-                    f"In the {name} progression, the move from {start} to {end} "
-                    f"shows {article} {label}. {fact['short_explanation']}"
-                ),
-                fact_ids=fact["fact_ids"],
-                theory_labels=[fact["id"]],
+            claim = _named_relationship(
+                fact, f"In the {name} progression, the move from {start} to {end}"
             )
             if not validate_claims([claim], facts, results):
                 claims.append(claim)
@@ -118,3 +135,36 @@ def comparison_claims(state: AssistantState) -> list[Claim]:
             # The model still has the full context if one side lacks a safe claim.
             return []
     return claims
+
+
+def plain_generation_claims(state: AssistantState, opening: Claim | None) -> list[Claim]:
+    """Answer a literal four-chord request using two distinct tool relationships."""
+    if opening is None or state["route"] != "generate":
+        return []
+    match = _PLAIN_GENERATION.fullmatch(state["raw_user_query"].strip())
+    if match is None:
+        return []
+    results = state.get("tool_results", {})
+    generated = results.get("generate_progression", {})
+    if generated.get("key") != f"{match['tonic']} {match['mode'].lower()}":
+        return []
+    top = _visible_suggestion(state)
+    if top is None or len(top.chords) != 4:
+        return []
+    facts = state.get("fact_pool", {})
+    for path in generated.get("paths", []):
+        if path["chords"] != top.chords:
+            continue
+        for fact in path["facts"]:
+            if (
+                fact["id"] in opening.theory_labels
+                or not fact["fact_ids"]
+                or not set(fact["fact_ids"]) <= set(top.fact_ids)
+            ):
+                continue
+            start = top.chords[fact["from_index"]]
+            end = top.chords[fact["to_index"]]
+            claim = _named_relationship(fact, f"The move from {start} to {end}")
+            if not validate_claims([claim], facts, results):
+                return [opening, claim]
+    return []
