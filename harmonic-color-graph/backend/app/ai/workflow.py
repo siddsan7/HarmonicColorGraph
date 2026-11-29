@@ -47,6 +47,7 @@ from app.ai.suggestion_explanation import (
     comparison_claims,
     plain_generation_claims,
     plain_recommendation_claims,
+    recommendation_color_fact,
     suggestion_claim,
 )
 from app.ai.text import extract_chords
@@ -836,7 +837,7 @@ class AssistantWorkflow:
         except ValueError:
             return self._parse_intent(state)
         lookup = _suggestion_call(guess, guess.key)
-        if lookup is None:
+        if lookup is None or (guess.task_type == "recommend" and len(guess.chords) == 16):
             return self._parse_intent(state)
 
         # Only the model crosses threads. Domain tools retain their request-scoped
@@ -951,6 +952,11 @@ class AssistantWorkflow:
             route = "clarify"
         elif not intent.chords and route not in {"generate", "clarify", "explain"}:
             route = "clarify"
+        elif route == "recommend" and len(intent.chords) == 16:
+            return {
+                "route": "clarify",
+                "fallback_message": "Use up to 15 chords so there is room for a next chord.",
+            }
         elif route == "similar" and len(state.get("input_chords", [])) < 3:
             route = "clarify"
         elif route == "compare" and len(intent.variants) != 2:
@@ -1013,14 +1019,25 @@ class AssistantWorkflow:
             facts.update(_fact_pool(result, name))
             results[f"{name}:{index}" if name in results else name] = result["data"]
             if name == "recommend_next":
-                for item in result["data"]["data"]["recommendations"]:
+                for row_index, item in enumerate(result["data"]["data"]["recommendations"]):
                     candidate_chords = [*intent.chords, item["chord"]]
                     allowed.add(item["chord"])
+                    fact_ids = list(item["fact_ids"])
+                    if fact_ids and len(intent.chords) >= 2:
+                        for feature, delta in sorted(item["color"].items()):
+                            fact_id = recommendation_color_fact(row_index, feature)
+                            subject = f"Option {row_index + 1} {feature} change ({delta:+.3f})"
+                            facts[fact_id] = {
+                                "tool": "recommend_next",
+                                "source": "color",
+                                "subject": subject,
+                            }
+                            fact_ids.append(fact_id)
                     candidates.append(
                         AssistantCandidate(
                             chords=candidate_chords,
                             score=item["score"],
-                            fact_ids=item["fact_ids"],
+                            fact_ids=fact_ids,
                             explanation=item.get("explanation"),
                             source_tool=name,
                         )

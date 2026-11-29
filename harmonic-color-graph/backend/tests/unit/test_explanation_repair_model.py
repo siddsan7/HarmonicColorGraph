@@ -161,6 +161,9 @@ def test_plain_recommendation_keeps_the_models_strength_and_explains_from_eviden
     assert "brighter" in claims[0]["text"]
     assert "corpus" in claims[1]["text"]
     assert len(claims) == 2
+    facts = final["response"]["facts"]
+    assert {facts[fact_id]["source"] for fact_id in claims[0]["fact_ids"]} == {"color"}
+    assert {facts[fact_id]["source"] for fact_id in claims[1]["fact_ids"]} == {"corpus"}
 
 
 def test_unanswered_recommendation_retains_a_grounded_observation():

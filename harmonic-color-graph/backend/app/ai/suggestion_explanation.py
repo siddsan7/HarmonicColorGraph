@@ -26,6 +26,10 @@ _PLAIN_GENERATION = re.compile(
 )
 
 
+def recommendation_color_fact(index: int, feature: str) -> str:
+    return f"color:recommend_next:{index}:{feature}"
+
+
 def _visible_suggestion(state: AssistantState) -> AssistantCandidate | None:
     return next(
         (item for item in state.get("validated_candidates", []) if 1 <= len(item.fact_ids) <= 64),
@@ -78,8 +82,12 @@ def suggestion_claim(state: AssistantState) -> Claim | None:
 def _recommendation_claims(state: AssistantState, top: AssistantCandidate) -> list[Claim]:
     results = state.get("tool_results", {})
     facts = state.get("fact_pool", {})
-    for row in results.get("recommend_next", {}).get("data", {}).get("recommendations", []):
-        if row["chord"] != top.chords[-1] or row["fact_ids"] != top.fact_ids:
+    rows = results.get("recommend_next", {}).get("data", {}).get("recommendations", [])
+    for index, row in enumerate(rows):
+        corpus_facts = row["fact_ids"]
+        if not corpus_facts or row["chord"] != top.chords[-1]:
+            continue
+        if not set(corpus_facts) <= set(top.fact_ids):
             continue
         chord = row["chord"]
         count = row["evidence"]["count"]
@@ -93,7 +101,7 @@ def _recommendation_claims(state: AssistantState, top: AssistantCandidate) -> li
             support = f"The corpus records {chord} repeating."
         else:
             support = f"The corpus records a move from {previous} to {chord}."
-        texts = [support]
+        claims = [Claim(text=support, fact_ids=corpus_facts)]
         axes = state["parsed_intent"].intent_axes if len(top.chords) >= 3 else {}
         for axis in sorted(axes, key=lambda name: -abs(axes[name])):
             if axis not in _COLOR_DIRECTIONS or not axes[axis]:
@@ -113,9 +121,10 @@ def _recommendation_claims(state: AssistantState, top: AssistantCandidate) -> li
                     "than the previous chord change."
                 )
             )
-            texts.insert(0, text)
-            break
-        claims = [Claim(text=text, fact_ids=top.fact_ids) for text in texts]
+            fact_id = recommendation_color_fact(index, feature)
+            if fact_id in facts:
+                claims.insert(0, Claim(text=text, fact_ids=[fact_id]))
+                break
         return [claim for claim in claims if not validate_claims([claim], facts, results)]
     return []
 
