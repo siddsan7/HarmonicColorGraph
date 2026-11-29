@@ -1003,9 +1003,14 @@ class AssistantWorkflow:
         for index, (name, args) in enumerate(calls):
             try:
                 lookup = state.get("suggestion_lookup")
+                result = None
                 if lookup is not None and (name, args) == lookup[:2]:
-                    result = lookup[2]
-                else:
+                    data = lookup[2]["data"]
+                    meta = data["meta"] if name == "recommend_next" else data
+                    # The speculative session may have read a previously active corpus.
+                    if self.tools.active_corpus_version() == meta["corpus_version"]:
+                        result = lookup[2]
+                if result is None:
                     prepared = (
                         state.get("candidate_lookup")
                         if lookup is not None and name == lookup[0]
