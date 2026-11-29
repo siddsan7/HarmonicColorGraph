@@ -37,6 +37,16 @@ class RequestDiagnostics:
                 setattr(workflow, attr, self._model(model, stage))
 
     def _model(self, model, stage):
+        def record(prompt, started, outcome):
+            self.model_calls.append(
+                {
+                    "stage": stage,
+                    "latency_ms": (time.perf_counter() - started) * 1000,
+                    "prompt_bytes": len(prompt.encode("utf-8")),
+                    "outcome": outcome,
+                }
+            )
+
         def call(prompt):
             started = time.perf_counter()
             outcome = "error"
@@ -45,15 +55,21 @@ class RequestDiagnostics:
                 outcome = "returned"
                 return result
             finally:
-                self.model_calls.append(
-                    {
-                        "stage": stage,
-                        "latency_ms": (time.perf_counter() - started) * 1000,
-                        "prompt_bytes": len(prompt.encode("utf-8")),
-                        "outcome": outcome,
-                    }
-                )
+                record(prompt, started, outcome)
 
+        inner_stream = getattr(model, "stream", None)
+        if inner_stream is not None:
+            # Keep the claim-streaming path that production uses.
+            def stream(prompt):
+                started = time.perf_counter()
+                outcome = "error"
+                try:
+                    yield from inner_stream(prompt)
+                    outcome = "returned"
+                finally:
+                    record(prompt, started, outcome)
+
+            call.stream = stream
         return call
 
     def event(self, event: str, payload: dict[str, Any]) -> None:

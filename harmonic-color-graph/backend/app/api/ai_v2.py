@@ -23,7 +23,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.ai.logs import AIQueryStore
-from app.ai.state import AssistantResponse, CandidatePreview
+from app.ai.state import AssistantResponse, CandidatePreview, Claim
 from app.ai.tools import HarmonicTools
 from app.ai.usage import UsageMeter, request_cost_bound
 from app.ai.workflow import AssistantWorkflow
@@ -166,6 +166,14 @@ class AIQueryRuntime:
                         raise RuntimeError("Assistant model cost exceeded its reserved bound")
                     if kind == "candidates":
                         payload = CandidatePreview.model_validate(payload).model_dump(mode="json")
+                    if kind == "claim":
+                        index = payload["index"]
+                        claim = Claim.model_validate(
+                            {k: v for k, v in payload.items() if k != "index"}
+                        )
+                        if type(index) is not int or index < 0:
+                            raise ValueError("Claim index must be a non-negative integer")
+                        payload = {"index": index, **claim.model_dump(mode="json")}
                     if kind == "final":
                         response = AssistantResponse.model_validate(payload["response"])
                         usage = self._accounted_usage(

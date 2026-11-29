@@ -80,6 +80,43 @@ background thread avoids that cost but only helps an instance that stayed up
 for several seconds before its first assistant query. Warm requests are
 unaffected.
 
+### Change 2: stream the explanation claim by claim
+
+The explanation call now streams. Each claim object is parsed as soon as the
+next one starts (or the JSON closes), checked on its own with the existing
+`validate_claims`, and sent as an SSE `claim` event (plus a cumulative
+`partial` for older clients) only if it passes. Rules:
+
+- A claim that fails validation is dropped and never sent; its codes go into
+  `errors` as `explanation_claims_dropped:…`.
+- The existing repair call and deterministic fallback run only when no claim
+  passed. Previously one invalid claim discarded the whole draft and forced a
+  repair.
+- If the model call fails after a valid claim was sent, the sent claims are
+  kept as the answer and the failure is recorded.
+- The final response's claims always equal, in order, the claims streamed.
+
+Warm, 50 requests, $0.91 ([`streaming.json`](assistant-latency-2026-11-29/streaming.json)):
+
+| Client metric | Before p50 / p95 | After p50 / p95 |
+|---|---:|---:|
+| Suggestions | 1.44 / 3.64 s | 1.41 / 2.47 s |
+| Explanation text after suggestions | 3.80 / 5.83 s | 1.53 / 3.05 s |
+| First explanation text (from send) | 5.02 / 8.62 s | 3.18 / 6.48 s |
+| Full answer | 5.03 / 8.63 s | 4.29 / 6.49 s |
+
+Explanation calls fell from 69 to 49 for 48 requests (repairs 21 → 1) and
+deterministic fallbacks from 13 to 3. Validated claims shown rose from 90 to
+105; 27 requests had at least one claim dropped (song provenance 15, chord
+provenance 12, theory registry 12, figure provenance 3). The first claim
+reached the server p50 1.51 s / p95 3.56 s after the explanation call
+started. Suggestions did not change by design; their p95 moved with the
+run-to-run noise in the intent call.
+
+In the real app behind the Next.js proxy, claims rendered one by one before
+the final answer (for one recommend query: suggestions at 2.2 s, claims at
+7.9, 8.6 and 9.4 s, final at 9.4 s), so the proxy does not buffer the stream.
+
 ## The unaccounted production time
 
 The production request (8.9 s total, 0.24 s first byte, ~3.5 s not covered

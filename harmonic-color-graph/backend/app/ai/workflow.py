@@ -8,9 +8,12 @@ import os
 import re
 import time
 from collections.abc import Callable, Iterator
+from functools import partial
 from typing import Any, Literal
 
 from langchain_core.exceptions import OutputParserException
+from langchain_core.utils.json import parse_partial_json
+from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langsmith.run_helpers import tracing_context
 from pydantic import ValidationError
@@ -43,7 +46,7 @@ from app.ai.usage import (
     UsageMeter,
     configured_rates,
 )
-from app.ai.validators import ClaimValidationError, validate_claims, validate_draft
+from app.ai.validators import ClaimValidationError, validate_claims
 from app.core import telemetry
 from app.core.metrics import emit_metric
 
@@ -285,6 +288,18 @@ def _llm_calls(
         **_model_options(main_name, "HCG_LLM"),
     )
 
+    def record_usage(raw: Any, name: str, rate_prefix: str, span: Any) -> None:
+        if meter is None:
+            return
+        input_rate, output_rate = configured_rates(name, rate_prefix)
+        prior_in, prior_out, prior_cost = meter.tokens_in, meter.tokens_out, meter.cost_usd
+        meter.record(raw, name, input_rate=input_rate, output_rate=output_rate)
+        emit_metric("ai_tokens_in", meter.tokens_in - prior_in, model=name)
+        emit_metric("ai_tokens_out", meter.tokens_out - prior_out, model=name)
+        emit_metric("ai_cost_usd", float(meter.cost_usd - prior_cost), model=name)
+        span.set_attribute("gen_ai.usage.input_tokens", meter.tokens_in - prior_in)
+        span.set_attribute("gen_ai.usage.output_tokens", meter.tokens_out - prior_out)
+
     def tracked(
         model: Any,
         schema: type,
@@ -300,26 +315,7 @@ def _llm_calls(
                 span.set_attribute("gen_ai.request.model", name)
                 try:
                     result = runnable.invoke(prompt)
-                    if meter is not None:
-                        input_rate, output_rate = configured_rates(name, rate_prefix)
-                        prior_in, prior_out, prior_cost = (
-                            meter.tokens_in,
-                            meter.tokens_out,
-                            meter.cost_usd,
-                        )
-                        meter.record(
-                            result["raw"],
-                            name,
-                            input_rate=input_rate,
-                            output_rate=output_rate,
-                        )
-                        emit_metric("ai_tokens_in", meter.tokens_in - prior_in, model=name)
-                        emit_metric("ai_tokens_out", meter.tokens_out - prior_out, model=name)
-                        emit_metric("ai_cost_usd", float(meter.cost_usd - prior_cost), model=name)
-                        span.set_attribute("gen_ai.usage.input_tokens", meter.tokens_in - prior_in)
-                        span.set_attribute(
-                            "gen_ai.usage.output_tokens", meter.tokens_out - prior_out
-                        )
+                    record_usage(result["raw"], name, rate_prefix, span)
                 except Exception:
                     emit_metric("ai_llm_error_count", 1, model=name)
                     raise
@@ -335,6 +331,60 @@ def _llm_calls(
 
         return invoke
 
+    def streamed_claims(model: Any, name: str, rate_prefix: str) -> StructuredCall:
+        """ExplanationDraft call that can also yield each claim object once it is complete.
+
+        Yielded claims are unvalidated model output; the workflow validates each
+        one before anything reaches a client.
+        """
+        whole = tracked(model, ExplanationDraft, name, rate_prefix, method="json_schema")
+
+        def stream(prompt: str) -> Iterator[dict[str, Any]]:
+            # The same schema-bound model `with_structured_output` builds, without
+            # its whole-message parser, so text chunks arrive as they are generated.
+            bound = model.with_structured_output(
+                ExplanationDraft, include_raw=False, method="json_schema"
+            ).first
+            started = time.perf_counter()
+            raw: Any = None
+            text = ""
+            emitted = 0
+            # Not the current span: this generator yields to the caller while open.
+            span = telemetry.tracer.start_span(
+                "ai.model", record_exception=False, set_status_on_exception=False
+            )
+            span.set_attribute("gen_ai.request.model", name)
+            try:
+                for chunk in bound.stream(prompt):
+                    raw = chunk if raw is None else raw + chunk
+                    piece = chunk.text
+                    if not piece:
+                        continue
+                    text += piece
+                    # Every claim before the one being written is complete.
+                    claims = _partial_claims(text)
+                    while emitted < len(claims) - 1:
+                        yield claims[emitted]
+                        emitted += 1
+            except Exception:
+                emit_metric("ai_llm_error_count", 1, model=name)
+                raise
+            finally:
+                if raw is not None:
+                    record_usage(raw, name, rate_prefix, span)
+                emit_metric("ai_llm_latency_ms", (time.perf_counter() - started) * 1000, model=name)
+                span.end()
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise StructuredOutputError(raw, OutputParserException(str(exc))) from None
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("claims"), list):
+                raise StructuredOutputError(raw, missing=True)
+            yield from parsed["claims"][emitted:]
+
+        whole.stream = stream  # type: ignore[attr-defined]
+        return whole
+
     return (
         tracked(
             fast,
@@ -345,9 +395,48 @@ def _llm_calls(
         ),
         # Native schema-constrained generation keeps nested claims as arrays.
         # Ordinary forced tool calling repeatedly returned invalid containers.
-        # Local schema and provenance validation still run on every response.
-        tracked(main, ExplanationDraft, main_name, "HCG_LLM", method="json_schema"),
+        # Local schema and provenance validation still run on every claim.
+        streamed_claims(main, main_name, "HCG_LLM"),
     )
+
+
+def _kept_claims(
+    state: AssistantState,
+    lifecycle: Callable[[str], None],
+    attempt: int,
+    accepted: list[Claim],
+    dropped: list[str],
+    late_error: str | None = None,
+) -> dict[str, Any]:
+    """Finish the explain node with the claims already validated (and maybe streamed)."""
+    lifecycle("repair_succeeded" if attempt else "first_pass_valid")
+    notes = [f"explanation_claims_dropped:{','.join(dropped)}"] if dropped else []
+    if dropped:
+        emit_metric("ai_validation_failure_count", 1)
+    if late_error:
+        notes.append(late_error)
+    update: dict[str, Any] = {"explanation": ExplanationDraft(claims=accepted), "fallback": False}
+    if notes:
+        update["errors"] = [*state.get("errors", []), *notes]
+    return update
+
+
+def _stream_writer() -> Callable[[Any], None]:
+    """LangGraph's custom stream writer; a no-op outside a streamed graph run."""
+    try:
+        return get_stream_writer()
+    except RuntimeError:
+        return lambda _chunk: None
+
+
+def _partial_claims(text: str) -> list[Any]:
+    """Claim objects visible in a partial JSON ExplanationDraft; the last may be incomplete."""
+    try:
+        parsed = parse_partial_json(text)
+    except (ValueError, TypeError):
+        return []
+    claims = parsed.get("claims") if isinstance(parsed, dict) else None
+    return claims if isinstance(claims, list) else []
 
 
 def _fact_pool(result: dict[str, Any], name: str) -> dict[str, dict[str, Any]]:
@@ -475,7 +564,22 @@ class AssistantWorkflow:
             "format_playback": "final",
         }
         final_payload: dict[str, Any] | None = None
-        for update in self._graph_updates(state):
+        sent: list[Claim] = []
+
+        def claim_events(claim: Claim) -> Iterator[tuple[str, dict[str, Any]]]:
+            sent.append(claim)
+            yield "claim", {"index": len(sent) - 1, **claim.model_dump(mode="json")}
+            # Cumulative validated text for clients that only render `partial`.
+            yield "partial", {"text": " ".join(item.text for item in sent)}
+
+        for item in self._graph_updates(state):
+            mode, update = item if isinstance(item, tuple) else ("updates", item)
+            if mode == "custom":
+                # Only claims that already passed validate_claims are published.
+                kind, claim = update
+                if kind == "claim" and isinstance(claim, Claim):
+                    yield from claim_events(claim)
+                continue
             for node, delta in update.items():
                 state.update(delta or {})
                 yield "step", {"node": node, "status": "completed"}
@@ -500,13 +604,14 @@ class AssistantWorkflow:
                         yield "candidates", preview.model_dump(mode="json")
                 if node == "explain":
                     draft = state.get("explanation")
-                    message = (
-                        " ".join(claim.text for claim in draft.claims)
-                        if draft
-                        else state.get("fallback_message", "")
-                    )
-                    if message:
-                        yield "partial", {"text": message}
+                    claims = draft.claims if draft else []
+                    if claims[: len(sent)] != sent:
+                        raise ValueError("Final explanation differs from streamed claims")
+                    # Deterministic fallback claims were never streamed.
+                    for claim in claims[len(sent) :]:
+                        yield from claim_events(claim)
+                    if not claims and state.get("fallback_message"):
+                        yield "partial", {"text": state["fallback_message"]}
                 if node == "final":
                     response = AssistantResponse.model_validate(state["response"])
                     final_payload = {
@@ -524,12 +629,13 @@ class AssistantWorkflow:
         if final_payload is not None:
             yield "final", final_payload
 
-    def _graph_updates(self, state: AssistantState) -> Iterator[dict[str, Any]]:
+    def _graph_updates(self, state: AssistantState) -> Iterator[tuple[str, Any]]:
+        """Yield `(mode, chunk)`: node updates, and validated claims as they pass."""
         with tracing_context(
             enabled=self._langsmith_enabled(),
             metadata={"hcg_trace_id": telemetry.current_trace_id()},
         ):
-            yield from self.graph.stream(state, stream_mode="updates")
+            yield from self.graph.stream(state, stream_mode=["updates", "custom"])
 
     def _intent_parser(self, state: AssistantState) -> dict[str, Any]:
         query = state["raw_user_query"]
@@ -825,6 +931,45 @@ class AssistantWorkflow:
         )
         return {"validated_candidates": ranked}
 
+    def _valid_claims(
+        self,
+        prompt: str,
+        facts: dict[str, Any],
+        tool_results: dict[str, Any],
+        accepted: list[Claim],
+        dropped: list[str],
+    ) -> None:
+        """Validate each model claim on its own and publish it as soon as it passes.
+
+        `accepted` and `dropped` are filled in place, so a caller still has the
+        claims already published when the model call fails part-way.
+        """
+        assert self.explanation_model is not None
+        stream = getattr(self.explanation_model, "stream", None)
+        if stream is None:
+            raw_claims: Iterator[Any] = iter(
+                ExplanationDraft.model_validate(self.explanation_model(prompt)).claims
+            )
+        else:
+            raw_claims = stream(prompt)
+        publish = _stream_writer()
+        for index, raw in enumerate(raw_claims):
+            if len(accepted) == 8:
+                # ExplanationDraft's limit; extra claims are never shown.
+                dropped.append(f"claim:{index}:limit")
+                continue
+            try:
+                claim = raw if isinstance(raw, Claim) else Claim.model_validate(raw)
+            except ValidationError:
+                dropped.append(f"claim:{index}:schema")
+                continue
+            codes = validate_claims([claim], facts, tool_results)
+            if codes:
+                dropped.extend(code.replace("claim:0:", f"claim:{index}:", 1) for code in codes)
+                continue
+            accepted.append(claim)
+            publish(("claim", claim))
+
     def _explain(self, state: AssistantState) -> dict[str, Any]:
         """Validate bounded prose and emit one terminal lifecycle outcome.
 
@@ -893,12 +1038,20 @@ class AssistantWorkflow:
                     # Count an attempted repair only when the second call starts.
                     emit_metric("ai_repair_attempt_count", 1)
                     lifecycle("repair_attempted")
+                accepted: list[Claim] = []
+                dropped: list[str] = []
+                keep = partial(_kept_claims, state, lifecycle, attempt, accepted, dropped)
                 try:
-                    draft = ExplanationDraft.model_validate(self.explanation_model(prompt))
-                    validate_draft(draft, facts, state.get("tool_results", {}))
-                    lifecycle("repair_succeeded" if attempt else "first_pass_valid")
-                    return {"explanation": draft, "fallback": False}
+                    self._valid_claims(
+                        prompt, facts, state.get("tool_results", {}), accepted, dropped
+                    )
+                    if not accepted:
+                        raise ClaimValidationError(dropped or ["claims:none_valid"])
+                    return keep()
                 except (ValueError, ValidationError) as exc:
+                    if accepted:
+                        # Claims already sent stay; nothing unvalidated was sent.
+                        return keep(f"explanation_stream_failed:{type(exc).__name__}")
                     emit_metric("ai_validation_failure_count", 1)
                     fallback_kind = "validation_exhausted"
                     error_code = f"explanation_validation_failed:{type(exc).__name__}"
@@ -920,6 +1073,8 @@ class AssistantWorkflow:
                             f"and registered theory labels. {advice}"
                         )
                 except Exception as exc:
+                    if accepted:
+                        return keep(f"explanation_model_failed:{type(exc).__name__}")
                     error_code = f"explanation_model_failed:{type(exc).__name__}"
                     fallback_kind = "provider_error"
                     lifecycle("provider_error")
