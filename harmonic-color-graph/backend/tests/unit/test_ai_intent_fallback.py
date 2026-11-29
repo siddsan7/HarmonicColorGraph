@@ -57,3 +57,29 @@ def test_fallback_does_not_override_valid_model_preferences():
     workflow = AssistantWorkflow(None, intent_model=lambda _prompt: parsed)
     result = workflow._intent_parser({"raw_user_query": "Recommend a darker next chord"})
     assert result["parsed_intent"] == parsed
+
+
+@pytest.mark.parametrize(
+    ("request_text", "expected"),
+    [
+        # A reducing verb before the quality asks for its opposite, like "less".
+        ("release the tension", {"tense_relaxed": 0.7}),
+        ("reduce the tension", {"tense_relaxed": 0.7}),
+        ("ease the tension", {"tense_relaxed": 0.7}),
+        ("resolve the tension", {"tense_relaxed": 0.7}),
+        ("lower the complexity", {"simple_complex": -0.7}),
+        ("reduce the surprise", {"common_surprising": -0.7}),
+        # Increasing or neutral verbs keep the stated direction.
+        ("increase the tension", {"tense_relaxed": -0.7}),
+        ("build tension", {"tense_relaxed": -0.7}),
+        ("add some complexity", {"simple_complex": 0.7}),
+    ],
+)
+def test_reducing_verbs_flip_direction(request_text, expected):
+    parsed = heuristic_intent(f"Recommend a next chord after Dm G C in C major; {request_text}")
+    assert parsed.intent_axes == expected
+
+
+def test_adjectives_before_a_quality_do_not_flip_it():
+    parsed = heuristic_intent("Recommend a calm smooth next chord after Dm G C in C major")
+    assert parsed.intent_axes == {"smooth": 0.7}
