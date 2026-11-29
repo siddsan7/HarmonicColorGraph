@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -168,6 +169,81 @@ def heuristic_intent(query: str) -> ParsedIntent:
     )
 
 
+# Models that reject forced `tool_choice`; structured output must use the
+# native JSON schema path instead of forced tool calling.
+_NO_FORCED_TOOL_PREFIXES = (
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
+    "claude-fable-5-1",
+    "claude-fable-5-2",
+    "claude-mythos-5-1",
+    "claude-mythos-5-2",
+)
+# Models that reject non-default sampling settings such as temperature.
+_FIXED_SAMPLING_PREFIXES = (
+    "claude-haiku-5",
+    "claude-sonnet-5",
+    "claude-opus-5",
+    "claude-opus-4-7",
+    "claude-opus-4-8",
+    "claude-fable",
+    "claude-mythos",
+)
+# Models that think by default. Forced tool calling is rejected while thinking
+# is on, so these use the native JSON schema path unless thinking is disabled.
+_DEFAULT_THINKING_PREFIXES = (
+    "claude-haiku-5",
+    "claude-sonnet-5",
+    "claude-opus-5",
+    "claude-fable",
+    "claude-mythos",
+)
+_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# Haiku 5.5 accepts thinking disabled only at these effort levels.
+_THINKING_OFF_EFFORTS = {None, "low", "medium", "high"}
+_logger = logging.getLogger(__name__)
+
+
+def _effort(prefix: str) -> str | None:
+    """Read `<prefix>_EFFORT`; an invalid value is ignored, never a per-request failure."""
+    raw = os.getenv(f"{prefix}_EFFORT", "").strip().lower()
+    if raw and raw not in _EFFORTS:
+        _logger.warning("Ignoring invalid %s_EFFORT; expected one of %s", prefix, _EFFORTS)
+        return None
+    return raw or None
+
+
+def _model_options(model: str, prefix: str, *, deterministic: bool = False) -> dict[str, Any]:
+    """Request options each model generation accepts.
+
+    Older models keep their original settings. Haiku 5.5 runs with thinking
+    off, as Haiku 4.5 did, so its small output budget goes to the answer and
+    forced tool calling stays valid; at effort xhigh or max, where thinking
+    cannot be disabled, it keeps thinking on. `<prefix>_EFFORT` optionally
+    sets `output_config.effort`.
+    """
+    options: dict[str, Any] = {}
+    effort = _effort(prefix)
+    if deterministic and not model.startswith(_FIXED_SAMPLING_PREFIXES):
+        options["temperature"] = 0
+    if model.startswith("claude-haiku-5") and effort in _THINKING_OFF_EFFORTS:
+        options["thinking"] = {"type": "disabled"}
+    if effort:
+        options["output_config"] = {"effort": effort}
+    return options
+
+
+def _structured_method(
+    model: str, options: dict[str, Any]
+) -> Literal["function_calling", "json_schema"]:
+    thinking_off = options.get("thinking", {}).get("type") == "disabled"
+    if model.startswith(_NO_FORCED_TOOL_PREFIXES) or (
+        model.startswith(_DEFAULT_THINKING_PREFIXES) and not thinking_off
+    ):
+        return "json_schema"
+    return "function_calling"
+
+
 def _llm_calls(
     meter: UsageMeter | None = None,
 ) -> tuple[StructuredCall | None, StructuredCall | None]:
@@ -177,18 +253,20 @@ def _llm_calls(
 
     fast_name = os.getenv("HCG_LLM_FAST_MODEL", "claude-haiku-4-5-20251001")
     main_name = os.getenv("HCG_LLM_MODEL", "claude-sonnet-5")
+    fast_options = _model_options(fast_name, "HCG_LLM_FAST", deterministic=True)
     fast = ChatAnthropic(
         model=fast_name,
-        temperature=0,
         max_tokens=FAST_MAX_OUTPUT_TOKENS,
         default_request_timeout=8,
         max_retries=0,
+        **fast_options,
     )
     main = ChatAnthropic(
         model=main_name,
         max_tokens=MAIN_MAX_OUTPUT_TOKENS,
         default_request_timeout=20,
         max_retries=0,
+        **_model_options(main_name, "HCG_LLM"),
     )
 
     def tracked(
@@ -242,7 +320,13 @@ def _llm_calls(
         return invoke
 
     return (
-        tracked(fast, ParsedIntent, fast_name, "HCG_LLM_FAST"),
+        tracked(
+            fast,
+            ParsedIntent,
+            fast_name,
+            "HCG_LLM_FAST",
+            method=_structured_method(fast_name, fast_options),
+        ),
         # Native schema-constrained generation keeps nested claims as arrays.
         # Ordinary forced tool calling repeatedly returned invalid containers.
         # Local schema and provenance validation still run on every response.
