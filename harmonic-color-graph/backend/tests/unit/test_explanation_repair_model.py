@@ -129,3 +129,35 @@ def test_plain_generation_explains_the_validated_suggestion_with_two_distinct_fa
     assert claims[0]["theory_labels"] != claims[1]["theory_labels"]
     assert all(set(c["fact_ids"]) <= set(preview["candidates"][0]["fact_ids"]) for c in claims)
     assert [c["text"] for c in claims] == [c["text"] for c in answer["claims"]]
+
+
+def test_plain_recommendation_keeps_the_models_strength_and_explains_from_evidence():
+    calls = []
+
+    def intent(prompt):
+        calls.append(prompt)
+        return {
+            "task_type": "recommend",
+            "chords": ["C", "Am", "F"],
+            "key": "C major",
+            "intent_axes": {"darker_brighter": 0.6},
+        }
+
+    def unexpected_explanation(prompt):
+        pytest.fail("The suggestion has enough evidence for a plain request.")
+
+    workflow = AssistantWorkflow(
+        seeded_tools(transition_facts=True),
+        intent_model=intent,
+        explanation_model=unexpected_explanation,
+        explanation_repair_model=unexpected_explanation,
+        parse_direct_recommendations=True,
+    )
+    events = list(workflow.stream("Suggest a brighter next chord for C Am F in C major."))
+    final = events[-1][1]
+    assert len(calls) == 1
+    assert final["parsed_intent"]["intent_axes"] == {"darker_brighter": 0.6}
+    claims = final["response"]["claims"]
+    assert "brighter" in claims[0]["text"]
+    assert "corpus" in claims[1]["text"]
+    assert len(claims) == 2

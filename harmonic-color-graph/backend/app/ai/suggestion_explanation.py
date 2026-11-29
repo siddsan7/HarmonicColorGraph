@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from app.ai.intent_fallback import literal_recommendation
 from app.ai.state import AssistantCandidate, AssistantState, Claim
 from app.ai.validators import validate_claims
 
@@ -51,39 +52,8 @@ def suggestion_claim(state: AssistantState) -> Claim | None:
     results = state.get("tool_results", {})
     facts = state.get("fact_pool", {})
     if top.source_tool == "recommend_next":
-        for row in results.get("recommend_next", {}).get("data", {}).get("recommendations", []):
-            if row["chord"] != top.chords[-1] or row["fact_ids"] != top.fact_ids:
-                continue
-            chord = row["chord"]
-            count = row["evidence"]["count"]
-            text = (
-                f"{chord} has corpus support as a next chord, with {count} observed "
-                f"continuation{'s' if count != 1 else ''} in the strongest matching history."
-                if count
-                else f"The corpus records a move from {top.chords[-2]} to {chord}."
-            )
-            axes = state["parsed_intent"].intent_axes if len(top.chords) >= 3 else {}
-            for axis in sorted(axes, key=lambda name: -abs(axes[name])):
-                if axis not in _COLOR_DIRECTIONS or not axes[axis]:
-                    continue
-                feature, negative, positive = _COLOR_DIRECTIONS[axis]
-                delta = row["color"].get(feature, 0)
-                if axis in {"tense_relaxed", "resolved_open"}:
-                    delta = -delta
-                if axes[axis] * delta > 0.01:
-                    direction = positive if delta > 0 else negative
-                    if axis == "tense_relaxed":
-                        text = f"The move to {chord} has {direction} than the previous change."
-                        break
-                    text = (
-                        f"The color analysis rates the move to {chord} as {direction} "
-                        "than the previous chord change."
-                    )
-                    break
-            claim = Claim(text=text, fact_ids=top.fact_ids)
-            if not validate_claims([claim], facts, results):
-                return claim
-    elif top.source_tool == "generate_progression":
+        return next(iter(_recommendation_claims(state, top)), None)
+    if top.source_tool == "generate_progression":
         for path in results.get("generate_progression", {}).get("paths", []):
             if path["chords"] != top.chords:
                 continue
@@ -103,6 +73,75 @@ def suggestion_claim(state: AssistantState) -> Claim | None:
                 if not validate_claims([claim], facts, results):
                     return claim
     return None
+
+
+def _recommendation_claims(state: AssistantState, top: AssistantCandidate) -> list[Claim]:
+    results = state.get("tool_results", {})
+    facts = state.get("fact_pool", {})
+    for row in results.get("recommend_next", {}).get("data", {}).get("recommendations", []):
+        if row["chord"] != top.chords[-1] or row["fact_ids"] != top.fact_ids:
+            continue
+        chord = row["chord"]
+        count = row["evidence"]["count"]
+        previous = top.chords[-2]
+        if count:
+            support = (
+                f"{chord} has corpus support as a next chord, with {count} observed "
+                f"continuation{'s' if count != 1 else ''} in the strongest matching history."
+            )
+        elif previous == chord:
+            support = f"The corpus records {chord} repeating."
+        else:
+            support = f"The corpus records a move from {previous} to {chord}."
+        texts = [support]
+        axes = state["parsed_intent"].intent_axes if len(top.chords) >= 3 else {}
+        for axis in sorted(axes, key=lambda name: -abs(axes[name])):
+            if axis not in _COLOR_DIRECTIONS or not axes[axis]:
+                continue
+            feature, negative, positive = _COLOR_DIRECTIONS[axis]
+            delta = row["color"].get(feature, 0)
+            if axis in {"tense_relaxed", "resolved_open"}:
+                delta = -delta
+            if axes[axis] * delta <= 0.01:
+                continue
+            direction = positive if delta > 0 else negative
+            text = (
+                f"The move to {chord} has {direction} than the previous change."
+                if axis == "tense_relaxed"
+                else (
+                    f"The color analysis rates the move to {chord} as {direction} "
+                    "than the previous chord change."
+                )
+            )
+            texts.insert(0, text)
+            break
+        claims = [Claim(text=text, fact_ids=top.fact_ids) for text in texts]
+        return [claim for claim in claims if not validate_claims([claim], facts, results)]
+    return []
+
+
+def plain_recommendation_claims(state: AssistantState) -> list[Claim]:
+    """Finish a literal color request only when both observations have evidence."""
+    literal = literal_recommendation(state["raw_user_query"])
+    confirmed = state["parsed_intent"]
+    if (
+        literal is None
+        or literal.chords != confirmed.chords
+        or literal.key != confirmed.key
+        or set(literal.intent_axes) != set(confirmed.intent_axes)
+        or any(
+            direction * confirmed.intent_axes[axis] <= 0
+            for axis, direction in literal.intent_axes.items()
+        )
+        or confirmed.section is not None
+        or confirmed.genre is not None
+    ):
+        return []
+    top = _visible_suggestion(state)
+    if top is None or top.source_tool != "recommend_next":
+        return []
+    claims = _recommendation_claims(state, top)
+    return claims if len(claims) == 2 else []
 
 
 def comparison_claims(state: AssistantState) -> list[Claim]:

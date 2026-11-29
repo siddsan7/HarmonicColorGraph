@@ -46,6 +46,7 @@ from app.ai.state import (
 from app.ai.suggestion_explanation import (
     comparison_claims,
     plain_generation_claims,
+    plain_recommendation_claims,
     suggestion_claim,
 )
 from app.ai.text import extract_chords
@@ -1185,6 +1186,10 @@ class AssistantWorkflow:
 
         if state.get("direct_comparison") and route == "compare":
             claims = comparison_claims(state)
+            if claims:
+                return {"explanation": ExplanationDraft(claims=claims), "fallback": False}
+        if self.explanation_repair_model is not None and route == "recommend":
+            claims = plain_recommendation_claims(state)
             if claims:
                 return {"explanation": ExplanationDraft(claims=claims), "fallback": False}
         opening = suggestion_claim(state)

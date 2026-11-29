@@ -25,8 +25,6 @@ _DIRECT_DIRECTIONS = {
     pattern: (axis, float(sign))
     for axis, directions in _DIRECTIONS.items()
     for pattern, sign in directions
-    # For these directions the model assigns different strengths to the same wording.
-    if (axis, sign) not in {("darker_brighter", 1), ("common_surprising", 1)}
 }
 _DIRECTION = rf"(?P<direction>{'|'.join(_DIRECT_DIRECTIONS)})"
 _PROGRESSION = r"(?P<progression>[^.!?\r\n]+?) (?i:in) (?P<tonic>[A-G][#b]?) (?i:major)"
@@ -97,8 +95,8 @@ def explicit_axes(query: str) -> dict[str, float]:
     }
 
 
-def direct_recommendation(query: str) -> ParsedIntent | None:
-    """Parse a complete major-key request for one unqualified color direction."""
+def literal_recommendation(query: str) -> ParsedIntent | None:
+    """Recognize a complete major-key request and its color direction."""
     query = query.strip()
     match = next(
         (match for rule in _DIRECT_RECOMMENDATIONS if (match := rule.fullmatch(query))), None
@@ -121,6 +119,17 @@ def direct_recommendation(query: str) -> ParsedIntent | None:
         key=f"{match['tonic']} major",
         intent_axes={axis: strength},
     )
+
+
+def direct_recommendation(query: str) -> ParsedIntent | None:
+    intent = literal_recommendation(query)
+    # The model assigns different strengths to these directions.
+    if intent and (
+        intent.intent_axes.get("darker_brighter") == 1
+        or intent.intent_axes.get("common_surprising") == 1
+    ):
+        return None
+    return intent
 
 
 _DIRECT_COMPARE = re.compile(
