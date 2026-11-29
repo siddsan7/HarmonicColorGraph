@@ -30,27 +30,33 @@ home connection, so differences under about 10% are noise.
 
 ## Baseline (`main` at `7a95f1f`, Haiku 5.5 + Sonnet 5.5)
 
-Warm, 50 requests (15 deterministic fallbacks, 2 by-design clarifications):
+Warm, 50 requests (13 deterministic fallbacks, 2 by-design clarifications):
 
 | Client metric | n | p50 | p95 |
 |---|---:|---:|---:|
-| First byte | 50 | 0.41 s | 0.64 s |
-| Suggestions | 30 | 1.79 s | 3.40 s |
-| Explanation text after suggestions | 30 | 4.41 s | 6.00 s |
-| Full answer | 50 | 5.93 s | 9.15 s |
+| First byte | 50 | 0.02 s | 0.11 s |
+| Suggestions | 30 | 1.44 s | 3.64 s |
+| Explanation text after suggestions | 30 | 3.80 s | 5.83 s |
+| Full answer | 50 | 5.03 s | 8.63 s |
 
-Server: intent call p50 1.03 s / p95 2.00 s; explanation calls (75 for 48
-requests, so 27 repairs) p50 2.73 s / p95 4.16 s; the explain node p50 4.23 s
-/ p95 7.40 s; time outside every node p50 37 ms. The explanation arrived in
-one piece when the explain node finished.
+Server: intent call p50 1.04 s / p95 2.10 s; explanation calls (69 for 48
+requests, so 21 repairs) p50 2.64 s / p95 4.19 s; the explain node p50 3.64 s
+/ p95 6.63 s; time outside every node p50 32 ms. The explanation arrived in
+one piece when the explain node finished. Cost: $1.27 for 51 requests. Raw
+rows: [`baseline.json`](assistant-latency-2026-11-29/baseline.json).
 
-Cold, 3 requests: process start to `/health` p50 4.8 s, then first byte p50
-4.4 s, of which 4.3 s fell outside every workflow node. The first assistant
-request in each process imported `langchain_anthropic` and the Anthropic SDK
-lazily (`-X importtime`: about 4.2 s for `anthropic` alone on this machine
-under load, mostly hundreds of beta type modules).
+An earlier run created a new `httpx.Client` per request; on Windows that
+added ~0.3 s (loading the certificate bundle) to every client-side number
+before the request was sent (curl saw the first byte in 9 ms). The harness
+now reuses one client, as a browser reuses its connection.
 
-Cost: $1.42 for 54 requests. Raw rows: [`baseline.json`](assistant-latency-2026-11-29/baseline.json).
+## Cold start
+
+A cold process paid a lazy import of `langchain_anthropic` and the Anthropic
+SDK inside its first assistant request (`-X importtime`: about 4 s for
+`anthropic` on this machine under load, mostly hundreds of beta type
+modules). The 3-request cold sample of an earlier run spent 4.3 s of a 4.4 s
+first byte outside every workflow node.
 
 ## The unaccounted production time
 

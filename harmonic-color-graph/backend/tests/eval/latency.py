@@ -136,8 +136,12 @@ class Server:
             self.process.kill()
 
 
-def query(url: str, text: str) -> dict[str, Any]:
-    """Send one query and record client-side event times in ms after sending."""
+def query(client: httpx.Client, url: str, text: str) -> dict[str, Any]:
+    """Send one query and record client-side event times in ms after sending.
+
+    Reuse one client: creating an httpx client loads the certificate bundle,
+    which took ~300 ms per request on Windows and is not request latency.
+    """
     marks: dict[str, float | None] = {
         "first_byte_ms": None,
         "candidates_ms": None,
@@ -151,7 +155,7 @@ def query(url: str, text: str) -> dict[str, Any]:
     started = time.perf_counter()
     kind = ""
     data: list[str] = []
-    with httpx.stream(
+    with client.stream(
         "POST",
         f"{url}/v2/ai/query",
         json={"query": text},
@@ -310,7 +314,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
         f"Label: `{report['label']}`. Mode: {report['mode']}. Models: "
         f"{report['models']}. Data: seeded F76 fixture, local SQLite, uvicorn on 127.0.0.1.",
-        f"Metered model cost: ${report['cost_usd']} (cap ${report['max_cost_usd']}).",
+        f"Metered model cost: ${report['cost_usd']} (cap ${report['max_cost_usd']}). "
+        f"Cold idle before first query: {report['cold_idle_s']} s.",
         "",
     ]
     for phase in ("warm", "cold"):
@@ -363,7 +368,13 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 
 def run(
-    *, requests: int, cold: int, max_cost_usd: Decimal, label: str, inputs: list[str]
+    *,
+    requests: int,
+    cold: int,
+    max_cost_usd: Decimal,
+    label: str,
+    inputs: list[str],
+    cold_idle_s: float = 0,
 ) -> dict[str, Any]:
     if max_cost_usd <= 0:
         raise ValueError("Cost cap must be positive")
@@ -395,7 +406,10 @@ def run(
             try:
                 startup_ms.append(server.startup_ms)
                 import_ms.append(server.app_import_ms)
-                row = query(server.url, inputs[index % len(inputs)])
+                # An instance often answers other routes before its first assistant query.
+                time.sleep(cold_idle_s)
+                with httpx.Client() as client:
+                    row = query(client, server.url, inputs[index % len(inputs)])
                 record = server.server_records().get(row["query_id"])
                 account(record)
                 cold_rows.append({"input_index": index % len(inputs), **_join(row, record)})
@@ -405,19 +419,21 @@ def run(
     warm_rows: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="hcg-latency-") as workdir:
         server = Server(Path(workdir))
+        client = httpx.Client()
         try:
             if affordable():
-                warmup = query(server.url, inputs[-1])
+                warmup = query(client, server.url, inputs[-1])
                 account(server.server_records().get(warmup["query_id"]))
             for index in range(requests):
                 if not affordable():
                     stopped_for_cost = True
                     break
-                row = query(server.url, inputs[index % len(inputs)])
+                row = query(client, server.url, inputs[index % len(inputs)])
                 record = server.server_records().get(row["query_id"])
                 account(record)
                 warm_rows.append({"input_index": index % len(inputs), **_join(row, record)})
         finally:
+            client.close()
             server.stop()
 
     live = bool(os.getenv("ANTHROPIC_API_KEY"))
@@ -433,6 +449,7 @@ def run(
         else "none (deterministic fallback)",
         "max_cost_usd": str(max_cost_usd),
         "cost_usd": str(spent),
+        "cold_idle_s": cold_idle_s,
         "stopped_for_cost": stopped_for_cost,
         "cold": {
             "startup_ms": startup_ms,
@@ -448,6 +465,12 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m tests.eval.latency", description=__doc__)
     parser.add_argument("--requests", type=int, default=50)
     parser.add_argument("--cold", type=int, default=3)
+    parser.add_argument(
+        "--cold-idle-s",
+        type=float,
+        default=0,
+        help="Seconds a cold process stays idle after /health before its first query",
+    )
     parser.add_argument("--max-cost-usd", type=Decimal, default=Decimal("2"))
     parser.add_argument("--label", default="local")
     parser.add_argument("--corpus", type=Path, default=CORPUS)
@@ -460,6 +483,7 @@ def main(argv: list[str] | None = None) -> None:
         max_cost_usd=args.max_cost_usd,
         label=args.label,
         inputs=inputs,
+        cold_idle_s=args.cold_idle_s,
     )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     stem = f"latency-{args.label}"
