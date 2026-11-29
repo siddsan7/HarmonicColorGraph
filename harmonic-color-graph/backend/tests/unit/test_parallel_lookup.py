@@ -1,5 +1,6 @@
 """Speculative lookups must overlap parsing and use the confirmed tool arguments."""
 
+from contextlib import contextmanager
 from threading import Event, get_ident
 
 import pytest
@@ -51,7 +52,7 @@ def test_lookup_overlaps_model_and_reuses_matching_result(query, tool_name, monk
     [
         ({"count": 1}, {"limit": 1}),
         ({"section": "chorus"}, {"section": "chorus"}),
-        ({"intent_axes": {"warmth": 1.0}}, {"intent": {"warmth": 1.0}}),
+        ({"intent_axes": {"darker_brighter": 1.0}}, {"intent": {"darker_brighter": 1.0}}),
     ],
 )
 def test_conflicting_lookup_is_redone_using_confirmed_intent(changes, expected_args, monkeypatch):
@@ -71,7 +72,13 @@ def test_conflicting_lookup_is_redone_using_confirmed_intent(changes, expected_a
     for key, expected in expected_args.items():
         assert calls[0][key] != expected
         assert calls[1][key] == expected
-    assert len(answer.candidates) <= parsed.count
+
+    class SerialWorkflow(AssistantWorkflow):
+        _intent_parser = AssistantWorkflow._parse_intent
+
+    baseline = SerialWorkflow(seeded_tools(transition_facts=True), intent_model=lambda _: parsed)
+    timing = {"tool_results": {"recommend_next": {"meta": {"latency_ms"}}}}
+    assert answer.model_dump(exclude=timing) == baseline.run(RECOMMEND).model_dump(exclude=timing)
 
 
 def test_discarded_lookup_never_reaches_stream(monkeypatch):
@@ -122,3 +129,33 @@ def test_offline_intent_parser_performs_no_early_lookup(monkeypatch):
     workflow = AssistantWorkflow(tools)
     result = workflow._intent_parser(workflow._initial_state(RECOMMEND))
     assert result["parsed_intent"] == heuristic_intent(RECOMMEND)
+
+
+def test_failed_lookup_scope_closes_before_authoritative_retry(monkeypatch):
+    tools = seeded_tools(transition_facts=True)
+    speculative = seeded_tools(transition_facts=True)
+    events = []
+    original = tools.call
+
+    def fail_lookup(name, args):
+        raise ToolError("database_unavailable", "read failed")
+
+    @contextmanager
+    def lookup_scope():
+        try:
+            yield speculative
+        finally:
+            events.append("closed")
+
+    def confirmed(name, args):
+        if name == "recommend_next":
+            events.append("retried")
+        return original(name, args)
+
+    monkeypatch.setattr(speculative, "call", fail_lookup)
+    monkeypatch.setattr(tools, "call", confirmed)
+    answer = AssistantWorkflow(
+        tools, intent_model=lambda _: heuristic_intent(RECOMMEND), lookup_scope=lookup_scope
+    ).run(RECOMMEND)
+    assert answer.candidates
+    assert events == ["closed", "retried"]

@@ -8,6 +8,9 @@ import os
 import re
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, nullcontext
+from contextvars import copy_context
 from functools import partial
 from typing import Any, Literal
 
@@ -228,6 +231,27 @@ def heuristic_intent(query: str) -> ParsedIntent:
         intent_axes=explicit_axes(query) if route == "recommend" else {},
         export=_requests_playback(query),
     )
+
+
+def _suggestion_call(intent: ParsedIntent, key: str | None) -> tuple[str, dict[str, Any]] | None:
+    if intent.task_type == "recommend":
+        return "recommend_next", {
+            "progression": intent.chords,
+            "key": intent.key,
+            "genre": intent.genre,
+            "section": intent.section,
+            "intent": intent.intent_axes or None,
+            "limit": intent.count,
+        }
+    if intent.task_type == "generate":
+        return "generate_progression", {
+            "key": key or "C major",
+            "length": max(4, len(intent.chords)),
+            "k": intent.count,
+            "start": intent.chords[0] if intent.chords else None,
+            "genre": intent.genre,
+        }
+    return None
 
 
 # Models that reject forced `tool_choice`; structured output must use the
@@ -553,7 +577,9 @@ class AssistantWorkflow:
         *,
         intent_model: StructuredCall | None = None,
         explanation_model: StructuredCall | None = None,
+        lookup_scope: Callable[[], AbstractContextManager[HarmonicTools]] | None = None,
     ) -> None:
+        self.lookup_scope = lookup_scope
         self.tools = tools
         self.intent_model = intent_model
         self.explanation_model = explanation_model
@@ -618,10 +644,16 @@ class AssistantWorkflow:
 
     @classmethod
     def from_environment(
-        cls, tools: HarmonicTools, *, meter: UsageMeter | None = None
+        cls,
+        tools: HarmonicTools,
+        *,
+        meter: UsageMeter | None = None,
+        lookup_scope: Callable[[], AbstractContextManager[HarmonicTools]] | None = None,
     ) -> AssistantWorkflow:
         intent, explanation = _llm_calls(meter)
-        return cls(tools, intent_model=intent, explanation_model=explanation)
+        return cls(
+            tools, intent_model=intent, explanation_model=explanation, lookup_scope=lookup_scope
+        )
 
     def run(self, query: str) -> AssistantResponse:
         if not 1 <= len(query.strip()) <= 2000:
@@ -730,6 +762,30 @@ class AssistantWorkflow:
             yield from self.graph.stream(state, stream_mode=["updates", "custom"])
 
     def _intent_parser(self, state: AssistantState) -> dict[str, Any]:
+        if self.intent_model is None or self.tools is None:
+            return self._parse_intent(state)
+        try:
+            guess = heuristic_intent(state["raw_user_query"])
+        except ValueError:
+            return self._parse_intent(state)
+        lookup = _suggestion_call(guess, guess.key)
+        if lookup is None:
+            return self._parse_intent(state)
+
+        # Only the model crosses threads. Domain tools retain their request-scoped
+        # SQLAlchemy session, and the normal retrieval node owns all published facts.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            parsed = executor.submit(copy_context().run, self._parse_intent, state)
+            name, args = lookup
+            try:
+                scope = self.lookup_scope() if self.lookup_scope else nullcontext(self.tools)
+                with scope as tools:
+                    result = tools.call(name, args).model_dump(mode="json")
+            except ToolError:
+                return parsed.result()
+            return {**parsed.result(), "suggestion_lookup": (name, args, result)}
+
+    def _parse_intent(self, state: AssistantState) -> dict[str, Any]:
         query = state["raw_user_query"]
         if self.intent_model is None:
             return {
@@ -836,33 +892,9 @@ class AssistantWorkflow:
         regions = data.get("key_regions") or []
         key = intent.key or (regions[0]["key"] if regions else data.get("song_key"))
         calls: list[tuple[str, dict[str, Any]]] = []
-        if route == "recommend":
-            calls = [
-                (
-                    "recommend_next",
-                    {
-                        "progression": intent.chords,
-                        "key": intent.key,
-                        "genre": intent.genre,
-                        "section": intent.section,
-                        "intent": intent.intent_axes or None,
-                        "limit": intent.count,
-                    },
-                )
-            ]
-        elif route == "generate":
-            calls = [
-                (
-                    "generate_progression",
-                    {
-                        "key": key or "C major",
-                        "length": max(4, len(intent.chords)),
-                        "k": intent.count,
-                        "start": intent.chords[0] if intent.chords else None,
-                        "genre": intent.genre,
-                    },
-                )
-            ]
+        suggestion = _suggestion_call(intent, key) if route in {"recommend", "generate"} else None
+        if suggestion:
+            calls = [suggestion]
         elif route == "similar":
             calls = [
                 (
@@ -892,7 +924,11 @@ class AssistantWorkflow:
         errors = list(state.get("errors", []))
         for index, (name, args) in enumerate(calls):
             try:
-                result = self.tools.call(name, args).model_dump(mode="json")
+                lookup = state.get("suggestion_lookup")
+                if lookup is not None and (name, args) == lookup[:2]:
+                    result = lookup[2]
+                else:
+                    result = self.tools.call(name, args).model_dump(mode="json")
             except ToolError as exc:
                 errors.append(f"{name}:{exc.code}")
                 continue

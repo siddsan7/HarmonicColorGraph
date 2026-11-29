@@ -10,6 +10,7 @@ import logging
 import os
 import time
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -88,7 +89,16 @@ def _ip_hash(ip: str) -> str:
 
 
 def _default_workflow(session: Session, meter: UsageMeter) -> AssistantWorkflow:
-    return AssistantWorkflow.from_environment(HarmonicTools.from_session(session), meter=meter)
+    @contextmanager
+    def lookup_scope() -> Iterator[HarmonicTools]:
+        # Release the speculative read transaction before waiting for the model.
+        # A failed read must also leave the request and audit session usable.
+        with Session(bind=session.get_bind()) as lookup_session:
+            yield HarmonicTools.from_session(lookup_session)
+
+    return AssistantWorkflow.from_environment(
+        HarmonicTools.from_session(session), meter=meter, lookup_scope=lookup_scope
+    )
 
 
 @dataclass

@@ -118,6 +118,7 @@ class AssistantResponse(StrictModel):
 class AssistantState(TypedDict, total=False):
     raw_user_query: str
     parsed_intent: ParsedIntent
+    suggestion_lookup: tuple[str, dict[str, Any], dict[str, Any]]
     input_chords: list[str]
     analysis: dict[str, Any] | None
     route: Route
