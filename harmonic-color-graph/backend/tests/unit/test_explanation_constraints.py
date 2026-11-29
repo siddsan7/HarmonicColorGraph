@@ -53,7 +53,7 @@ def test_hint_does_not_turn_fitting_prompt_into_fallback(monkeypatch):
     full = prompts.pop()
     assert "Validation hints" in full
     # The hint sits between the fixed instructions and the evidence; drop it.
-    base = re.sub(r"Validation hints[^\n]*\n", "", full)
+    base = module._EXPANDED_EXPLANATION_INSTRUCTIONS + "Context: " + full.split("Context: ", 1)[1]
     base_bytes = len(base.encode())
     monkeypatch.setattr(module, "MAIN_MAX_PROMPT_BYTES", base_bytes)
     assert not workflow._explain(state())["fallback"]
@@ -169,7 +169,9 @@ def test_prompt_limit_keeps_feasible_initial_call_and_repair(monkeypatch, expand
     workflow = AssistantWorkflow(None, explanation_model=model)
     assert not workflow._explain(state())["fallback"]
     base = (
-        module._EXPANDED_EXPLANATION_INSTRUCTIONS + "Context: " + prompts[0].split("Context: ", 1)[1]
+        module._EXPANDED_EXPLANATION_INSTRUCTIONS
+        + "Context: "
+        + prompts[0].split("Context: ", 1)[1]
     )
     prompts.clear()
 
@@ -263,5 +265,7 @@ def test_seeded_workflow_repairs_chord_and_theory_wording(
     assert rule in prompts[1]
     assert instruction in prompts[1]
     assert bad_text not in prompts[1]
-    assert [(claim.text, claim.theory_labels) for claim in answer.claims[-1:]] == [(good_text, [label])]
+    assert [(claim.text, claim.theory_labels) for claim in answer.claims[-1:]] == [
+        (good_text, [label])
+    ]
     assert len(answer.claims) == (2 if query.startswith("Make") else 1)
