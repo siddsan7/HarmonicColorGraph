@@ -339,3 +339,22 @@ at least one validated claim. One explanation fell back to five registered
 relationship claims when its model drafts failed validation. The experiments
 cost $0.98 total.
 [Final F76 report](assistant-latency-2026-11-29/f76/full-answer.md).
+
+### Integrated release verification
+
+The reviewed stack at `6d292d3` was tested with main at `cace5a3`, live
+Haiku 5.5 drafts, Sonnet 5.5 for repair, and the same seeded local service.
+
+| Client measurement | Median | p95 |
+|---|---:|---:|
+| Suggestions (30 previews) | 0.072 s | 1.624 s |
+| First explanation after suggestions (30 previews) | 0.004 s | 0.007 s |
+| Full answer (50 requests) | 2.268 s | 3.988 s |
+
+All 50 warm requests completed and all five latency targets passed. F76
+passed 40/40, matched all ten scores on main, and supplied a validated claim
+for every non-clarification case. The two clarifications were the only
+fallbacks. A separate audit with transition facts enabled checked all 12
+recommendations and 8 generations for stream order and cited evidence,
+including 7 citations backed by measured changes. The live runs cost $0.098
+in total. Browser and production database timing remain unmeasured.
