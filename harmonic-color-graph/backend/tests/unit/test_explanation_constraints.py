@@ -137,3 +137,19 @@ def test_hints_leave_repair_headroom(monkeypatch):
 def test_relationship_span_code_has_specific_repair_advice():
     advice = repair_advice(("claim:1:relationship_span",))
     assert "chord indices" in advice and "claims array" not in advice
+
+
+def test_hints_list_citable_facts_and_song_identities_within_extra_budget():
+    from app.ai.explanation_constraints import MAX_EXTRA_HINT_BYTES
+
+    hint = explanation_hints({**FACTS, "relationship:invented:1:2": {}}, TOOLS)
+    assert "Citable fact_ids (copy exactly): " in hint
+    assert "relationship:deceptive" in hint.split("Citable fact_ids", 1)[1]
+    assert "Verified song identities" in hint
+    assert len(hint.encode()) <= MAX_HINT_BYTES + MAX_EXTRA_HINT_BYTES
+    no_songs = {key: value for key, value in FACTS.items() if not key.startswith("example:")}
+    assert "do not name songs" in explanation_hints(no_songs, TOOLS)
+    # A huge fact pool drops only the optional list, never the symbol hint.
+    many = {**FACTS, **{f"transition:{index}": {} for index in range(2000)}}
+    big = explanation_hints(many, TOOLS)
+    assert big.startswith("Validation hints") and "Citable fact_ids" not in big
