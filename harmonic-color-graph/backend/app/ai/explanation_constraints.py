@@ -22,7 +22,10 @@ _REPAIR_ADVICE = {
         "chord positions or harmonic roles."
     ),
     "figure_provenance": "Omit figure names and describe the measured musical behavior.",
-    "objective_emotion": "Describe measured features; do not assert an emotion as objective fact.",
+    "objective_emotion": (
+        "Describe measured features in neutral terms. Omit mood and emotion words, "
+        "including those in the question."
+    ),
     "song_provenance": (
         "Omit song, artist and title names unless the exact identity is authorized by "
         "the cited example fact. An opaque song/database ID does not establish a title "

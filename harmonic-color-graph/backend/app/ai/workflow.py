@@ -1330,6 +1330,8 @@ class AssistantWorkflow:
         deterministic = _relationship_claims(state, facts) if route == "explain" else []
         if opening is not None:
             deterministic = [opening]
+        elif self.explanation_repair_model is not None and route in {"recommend", "similar"}:
+            deterministic = _relationship_claims(state, facts, limit=1)
         return {
             "explanation": ExplanationDraft(claims=deterministic) if deterministic else None,
             "fallback_message": message,

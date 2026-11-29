@@ -161,3 +161,19 @@ def test_plain_recommendation_keeps_the_models_strength_and_explains_from_eviden
     assert "brighter" in claims[0]["text"]
     assert "corpus" in claims[1]["text"]
     assert len(claims) == 2
+
+
+def test_unanswered_recommendation_retains_a_grounded_observation():
+    def rejected(prompt):
+        return {"claims": [{"text": "This chord is objectively sad.", "fact_ids": ["invented"]}]}
+
+    workflow = AssistantWorkflow(
+        seeded_tools(transition_facts=False),
+        explanation_model=rejected,
+        explanation_repair_model=rejected,
+    )
+    answer = workflow.run("Recommend a dreamy next chord after C Am F in C major.")
+    assert answer.fallback
+    assert len(answer.claims) == 1
+    assert not validate_claims(answer.claims, answer.facts, answer.tool_results)
+    assert "objectively sad" not in answer.message
