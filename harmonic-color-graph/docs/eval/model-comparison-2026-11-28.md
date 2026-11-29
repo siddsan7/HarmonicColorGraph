@@ -16,6 +16,12 @@ case selection. The comparison used the deterministic seeded tool fixture
 (`ai-eval-v1`), not the production corpus. Timings are in-process workflow
 times, not HTTP or browser latency.
 
+At `959f9d0`, Sonnet 5.5 requests carried a same-price server-side refusal
+fallback to Sonnet 5. Review later removed it (`22313e2`) because top-level
+usage omits a billed declined attempt. The runs did not record whether a
+fallback ever served a request, so the Sonnet 5.5 arms may include
+Sonnet 5 rescues.
+
 ## Results
 
 | Arm | Models | Threshold passes | Cost per answer | Median completion | Median first result |
