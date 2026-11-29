@@ -5,7 +5,10 @@ from __future__ import annotations
 import re
 import time
 from collections import OrderedDict
-from dataclasses import replace
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from math import exp
 from threading import Lock
 from typing import Any, Protocol
@@ -19,7 +22,7 @@ from app.db.stores.recommendation_candidates import CandidateReader
 from app.predict.ngram import KNPredictor, NgramHistory, PredictionResult, TokenPrediction
 from app.predict.realize import realize
 from app.recommend.candidates import generate_candidates
-from app.recommend.features import extract_features_many
+from app.recommend.features import CandidateFeatures, extract_features_many
 from app.recommend.scorer import score_candidates
 from app.recommend.selection import (
     select_bounded_intent,
@@ -44,6 +47,48 @@ _TOKEN = re.compile(r"^[Mm]:\S+$")
 _COUNT_CACHE: OrderedDict[tuple[str, int, int], tuple[int, int]] = OrderedDict()
 _COUNT_LOCK = Lock()
 _COUNT_CACHE_SIZE = 128
+
+
+@dataclass(frozen=True)
+class _CandidatePool:
+    features: list[CandidateFeatures]
+    sources: dict[str, frozenset[str]]
+    has_vector_evidence: bool
+
+
+@dataclass(frozen=True)
+class _LookupKey:
+    version: str
+    tokens: tuple[str, ...]
+    key: str
+    genre: str | None
+    section: str | None
+    context_lift: bool
+    mixing_k: float
+    max_order: int | None
+    reader_type: type
+
+
+@dataclass
+class RecommendationLookup:
+    """One request's reusable unranked evidence, detached from DB sessions."""
+
+    key: _LookupKey | None = None
+    prediction: PredictionResult | None = None
+    candidates: _CandidatePool | None = None
+
+    @contextmanager
+    def activate(self) -> Iterator[None]:
+        token = _ACTIVE_LOOKUP.set(self)
+        try:
+            yield
+        finally:
+            _ACTIVE_LOOKUP.reset(token)
+
+
+_ACTIVE_LOOKUP: ContextVar[RecommendationLookup | None] = ContextVar(
+    "recommendation_lookup", default=None
+)
 
 
 class ExampleReader(Protocol):
@@ -138,15 +183,36 @@ class RecommendationService:
         tokens, key, warnings = _input_tokens(request.progression, request.key)
         genre = _context_value(request.genre)
         section = _context_value(request.section)
-        retrieval_started = time.perf_counter()
-        with telemetry.safe_span("recommend.retrieval"):
-            prediction = self.predictor.predict(tokens, genre=genre, section=section, top_n=100)
-        emit_metric(
-            "recommend_retrieval_latency_ms", (time.perf_counter() - retrieval_started) * 1000
-        )
+        lookup = _ACTIVE_LOOKUP.get()
+        if lookup is not None:
+            lookup_key = _LookupKey(
+                version,
+                tuple(tokens),
+                key,
+                genre,
+                section,
+                self.predictor.context_lift,
+                self.predictor.mixing_k,
+                self.predictor.max_order_cap,
+                type(self.candidate_reader),
+            )
+            if lookup.key != lookup_key:
+                lookup.key = lookup_key
+                lookup.prediction = None
+                lookup.candidates = None
+        prediction = lookup.prediction if lookup is not None else None
+        if prediction is None:
+            retrieval_started = time.perf_counter()
+            with telemetry.safe_span("recommend.retrieval"):
+                prediction = self.predictor.predict(tokens, genre=genre, section=section, top_n=100)
+            emit_metric(
+                "recommend_retrieval_latency_ms", (time.perf_counter() - retrieval_started) * 1000
+            )
+            if lookup is not None:
+                lookup.prediction = prediction
         intent_mode = request.intent is not None or request.preset is not None
         recommendations = (
-            self._intent_items(prediction, tokens, key, request)
+            self._intent_items(prediction, tokens, key, request, lookup)
             if intent_mode
             else self._items(prediction, tokens, key, request.limit, request.include_explanations)
         )
@@ -200,9 +266,9 @@ class RecommendationService:
             warnings=warnings,
         )
 
-    def _intent_items(
-        self, prediction: PredictionResult, history: list[str], key: str, request: RecommendRequest
-    ) -> list[Recommendation]:
+    def _candidate_pool(
+        self, prediction: PredictionResult, history: list[str], key: str
+    ) -> _CandidatePool:
         with telemetry.safe_span("recommend.candidate_generation"):
             graph, embeddings = ([], [])
             if self.candidate_reader is not None:
@@ -222,17 +288,34 @@ class RecommendationService:
                 ]
             sources = {item.token: item.generators for item in pool}
         emit_metric("recommend_candidate_count", len(pool))
-        features = extract_features_many(pool, history, key)
+        return _CandidatePool(
+            features=extract_features_many(pool, history, key),
+            sources=sources,
+            has_vector_evidence=bool(embeddings)
+            or any(item.embedding_similarity is not None for item in pool),
+        )
+
+    def _intent_items(
+        self,
+        prediction: PredictionResult,
+        history: list[str],
+        key: str,
+        request: RecommendRequest,
+        lookup: RecommendationLookup | None,
+    ) -> list[Recommendation]:
+        pool = lookup.candidates if lookup is not None else None
+        if pool is None:
+            pool = self._candidate_pool(prediction, history, key)
+            if lookup is not None:
+                lookup.candidates = pool
         rerank_started = time.perf_counter()
         # Vector-source composition has not passed this policy's held-out gates.
-        selection_allowed = (
-            not embeddings
-            and not any(item.embedding_similarity is not None for item in pool)
-            and strong_balanced_request(request.intent, request.preset or "balanced")
+        selection_allowed = not pool.has_vector_evidence and strong_balanced_request(
+            request.intent, request.preset or "balanced"
         )
         with telemetry.safe_span("recommend.rerank"):
             scored = score_candidates(
-                features,
+                pool.features,
                 intent=request.intent,
                 preset=request.preset or "balanced",
                 # Short result lists still evaluate the required incumbents.
@@ -270,7 +353,7 @@ class RecommendationService:
         for item in base:
             row = by_token[item.token]
             supported = item.evidence.count > 0
-            provenance = sources[item.token]
+            provenance = pool.sources[item.token]
             origin_labels = (
                 ["Corpus supported"]
                 if supported

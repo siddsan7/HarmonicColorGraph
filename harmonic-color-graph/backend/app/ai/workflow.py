@@ -8,6 +8,9 @@ import os
 import re
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, nullcontext
+from contextvars import copy_context
 from functools import partial
 from typing import Any, Literal
 
@@ -23,7 +26,12 @@ from app.ai.explanation_constraints import (
     explanation_hints,
     repair_advice,
 )
-from app.ai.intent_fallback import explicit_axes, explicit_next_chord_command
+from app.ai.intent_fallback import (
+    direct_comparison,
+    direct_recommendation,
+    explicit_axes,
+    explicit_next_chord_command,
+)
 from app.ai.state import (
     INTENT_AXIS_GUIDE,
     AssistantCandidate,
@@ -35,6 +43,13 @@ from app.ai.state import (
     ParsedIntent,
     Route,
 )
+from app.ai.suggestion_explanation import (
+    comparison_claims,
+    plain_generation_claims,
+    plain_recommendation_claims,
+    recommendation_color_fact,
+    suggestion_claim,
+)
 from app.ai.text import extract_chords
 from app.ai.tools import HarmonicTools, ToolError
 from app.ai.usage import (
@@ -45,10 +60,13 @@ from app.ai.usage import (
     MAIN_MAX_PROMPT_BYTES,
     UsageMeter,
     configured_rates,
+    fast_explanation_enabled,
 )
 from app.ai.validators import ClaimValidationError, validate_claims
 from app.core import telemetry
 from app.core.metrics import emit_metric
+from app.recommend.generate import GenerationLookup
+from app.services.recommend import RecommendationLookup
 
 StructuredCall = Callable[[str], Any]
 _KEY = re.compile(r"\bin\s+([A-G](?:#|b)?\s+(?:major|minor))\b", re.IGNORECASE)
@@ -102,6 +120,28 @@ _EXPANDED_EXPLANATION_INSTRUCTIONS = EXPLANATION_INSTRUCTIONS.replace(
     "When a cited relationship fact supports a theory relationship, use its exact "
     "registered name and put its registry ID in theory_labels. Otherwise describe "
     "the observed movement or measured feature and leave theory_labels empty. ",
+)
+
+
+_DRAFT_ROUTE_GUIDANCE = {
+    "recommend": (
+        "Explain how the top suggestion addresses the requested change when its own facts "
+        "support that reason. Otherwise describe the limit of the evidence."
+    ),
+    "similar": (
+        "Distinguish retrieved neighbors from the input progression. "
+        "Explain what can be compared using the available facts."
+    ),
+    "compare": (
+        "Address both progressions. Give one concrete difference and cite facts "
+        "from both, or give one grounded observation for each progression."
+    ),
+    "generate": "Explain how a suggested progression addresses the request using its own facts.",
+}
+_DRAFT_RELATIONSHIP_GUIDANCE = (
+    "For each named relationship, describe only the chord move at the cited fact's indices "
+    "in that tool result. Read the fact's relationship ID and explanation before naming it. "
+    "Nearby moves can have different relationships."
 )
 
 
@@ -228,6 +268,27 @@ def heuristic_intent(query: str) -> ParsedIntent:
         intent_axes=explicit_axes(query) if route == "recommend" else {},
         export=_requests_playback(query),
     )
+
+
+def _suggestion_call(intent: ParsedIntent, key: str | None) -> tuple[str, dict[str, Any]] | None:
+    if intent.task_type == "recommend":
+        return "recommend_next", {
+            "progression": intent.chords,
+            "key": intent.key,
+            "genre": intent.genre,
+            "section": intent.section,
+            "intent": intent.intent_axes or None,
+            "limit": intent.count,
+        }
+    if intent.task_type == "generate":
+        return "generate_progression", {
+            "key": key or "C major",
+            "length": max(4, len(intent.chords)),
+            "k": intent.count,
+            "start": intent.chords[0] if intent.chords else None,
+            "genre": intent.genre,
+        }
+    return None
 
 
 # Models that reject forced `tool_choice`; structured output must use the
@@ -436,8 +497,9 @@ def _llm_calls(
                 emit_metric("ai_llm_error_count", 1, model=name)
                 raise
             finally:
-                if raw is not None:
-                    record_usage(raw, name, rate_prefix, span)
+                # A failed draft might be billed before the first chunk.
+                # Keep that call in the reservation even if the repair succeeds.
+                record_usage(raw, name, rate_prefix, span)
                 emit_metric("ai_llm_latency_ms", (time.perf_counter() - started) * 1000, model=name)
                 span.end()
             try:
@@ -451,20 +513,30 @@ def _llm_calls(
         whole.stream = stream  # type: ignore[attr-defined]
         return whole
 
-    return (
-        tracked(
-            fast,
-            ParsedIntent,
-            fast_name,
-            "HCG_LLM_FAST",
-            INTENT_INSTRUCTIONS,
-            method=_structured_method(fast_name, fast_options),
-        ),
-        # Native schema-constrained generation keeps nested claims as arrays.
-        # Ordinary forced tool calling repeatedly returned invalid containers.
-        # Local schema and provenance validation still run on every claim.
-        streamed_claims(main, main_name, "HCG_LLM"),
+    intent = tracked(
+        fast,
+        ParsedIntent,
+        fast_name,
+        "HCG_LLM_FAST",
+        INTENT_INSTRUCTIONS,
+        method=_structured_method(fast_name, fast_options),
     )
+    # Native JSON schema keeps nested claims as arrays. The workflow still
+    # validates each claim and bounds the number of attempts.
+    explanation = streamed_claims(main, main_name, "HCG_LLM")
+    if fast_explanation_enabled(fast_name):
+        draft = ChatAnthropic(
+            model=fast_name,
+            max_tokens=MAIN_MAX_OUTPUT_TOKENS,
+            default_request_timeout=8,
+            max_retries=0,
+            thinking={"type": "disabled"},
+        )
+        draft_call = streamed_claims(draft, fast_name, "HCG_LLM_FAST")
+        draft_call.repair = explanation  # type: ignore[attr-defined]
+        explanation = draft_call
+
+    return intent, explanation
 
 
 def _kept_claims(
@@ -474,6 +546,8 @@ def _kept_claims(
     accepted: list[Claim],
     dropped: list[str],
     late_error: str | None = None,
+    *,
+    opening: Claim | None = None,
 ) -> dict[str, Any]:
     """Finish the explain node with the claims already validated (and maybe streamed)."""
     lifecycle("repair_succeeded" if attempt else "first_pass_valid")
@@ -482,7 +556,8 @@ def _kept_claims(
         emit_metric("ai_validation_failure_count", 1)
     if late_error:
         notes.append(late_error)
-    update: dict[str, Any] = {"explanation": ExplanationDraft(claims=accepted), "fallback": False}
+    claims = [opening, *accepted] if opening else accepted
+    update: dict[str, Any] = {"explanation": ExplanationDraft(claims=claims), "fallback": False}
     if notes:
         update["errors"] = [*state.get("errors", []), *notes]
     return update
@@ -553,10 +628,16 @@ class AssistantWorkflow:
         *,
         intent_model: StructuredCall | None = None,
         explanation_model: StructuredCall | None = None,
+        explanation_repair_model: StructuredCall | None = None,
+        lookup_scope: Callable[[], AbstractContextManager[HarmonicTools]] | None = None,
+        parse_direct_recommendations: bool = False,
     ) -> None:
+        self.lookup_scope = lookup_scope
+        self.parse_direct_recommendations = parse_direct_recommendations
         self.tools = tools
         self.intent_model = intent_model
         self.explanation_model = explanation_model
+        self.explanation_repair_model = explanation_repair_model
         builder = StateGraph(AssistantState)
         nodes = {
             "intent_parser": self._intent_parser,
@@ -618,10 +699,21 @@ class AssistantWorkflow:
 
     @classmethod
     def from_environment(
-        cls, tools: HarmonicTools, *, meter: UsageMeter | None = None
+        cls,
+        tools: HarmonicTools,
+        *,
+        meter: UsageMeter | None = None,
+        lookup_scope: Callable[[], AbstractContextManager[HarmonicTools]] | None = None,
     ) -> AssistantWorkflow:
         intent, explanation = _llm_calls(meter)
-        return cls(tools, intent_model=intent, explanation_model=explanation)
+        return cls(
+            tools,
+            intent_model=intent,
+            explanation_model=explanation,
+            explanation_repair_model=getattr(explanation, "repair", None),
+            lookup_scope=lookup_scope,
+            parse_direct_recommendations=True,
+        )
 
     def run(self, query: str) -> AssistantResponse:
         if not 1 <= len(query.strip()) <= 2000:
@@ -730,6 +822,43 @@ class AssistantWorkflow:
             yield from self.graph.stream(state, stream_mode=["updates", "custom"])
 
     def _intent_parser(self, state: AssistantState) -> dict[str, Any]:
+        if self.explanation_repair_model is not None:
+            comparison = direct_comparison(state["raw_user_query"])
+            if comparison is not None:
+                return {"parsed_intent": comparison, "direct_comparison": True}
+        if self.parse_direct_recommendations:
+            direct = direct_recommendation(state["raw_user_query"])
+            if direct is not None:
+                return {"parsed_intent": direct}
+        if self.intent_model is None or self.tools is None:
+            return self._parse_intent(state)
+        try:
+            guess = heuristic_intent(state["raw_user_query"])
+        except ValueError:
+            return self._parse_intent(state)
+        lookup = _suggestion_call(guess, guess.key)
+        if lookup is None or (guess.task_type == "recommend" and len(guess.chords) == 16):
+            return self._parse_intent(state)
+
+        # Only the model crosses threads. Domain tools retain their request-scoped
+        # SQLAlchemy session, and the normal retrieval node owns all published facts.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            parsed = executor.submit(copy_context().run, self._parse_intent, state)
+            name, args = lookup
+            prepared = RecommendationLookup() if name == "recommend_next" else GenerationLookup()
+            try:
+                scope = self.lookup_scope() if self.lookup_scope else nullcontext(self.tools)
+                with scope as tools, prepared.activate():
+                    result = tools.call(name, args).model_dump(mode="json")
+            except ToolError:
+                return parsed.result()
+            return {
+                **parsed.result(),
+                "suggestion_lookup": (name, args, result),
+                "candidate_lookup": prepared,
+            }
+
+    def _parse_intent(self, state: AssistantState) -> dict[str, Any]:
         query = state["raw_user_query"]
         if self.intent_model is None:
             return {
@@ -823,6 +952,11 @@ class AssistantWorkflow:
             route = "clarify"
         elif not intent.chords and route not in {"generate", "clarify", "explain"}:
             route = "clarify"
+        elif route == "recommend" and len(intent.chords) == 16:
+            return {
+                "route": "clarify",
+                "fallback_message": "Use up to 15 chords so there is room for a next chord.",
+            }
         elif route == "similar" and len(state.get("input_chords", [])) < 3:
             route = "clarify"
         elif route == "compare" and len(intent.variants) != 2:
@@ -836,33 +970,9 @@ class AssistantWorkflow:
         regions = data.get("key_regions") or []
         key = intent.key or (regions[0]["key"] if regions else data.get("song_key"))
         calls: list[tuple[str, dict[str, Any]]] = []
-        if route == "recommend":
-            calls = [
-                (
-                    "recommend_next",
-                    {
-                        "progression": intent.chords,
-                        "key": intent.key,
-                        "genre": intent.genre,
-                        "section": intent.section,
-                        "intent": intent.intent_axes or None,
-                        "limit": intent.count,
-                    },
-                )
-            ]
-        elif route == "generate":
-            calls = [
-                (
-                    "generate_progression",
-                    {
-                        "key": key or "C major",
-                        "length": max(4, len(intent.chords)),
-                        "k": intent.count,
-                        "start": intent.chords[0] if intent.chords else None,
-                        "genre": intent.genre,
-                    },
-                )
-            ]
+        suggestion = _suggestion_call(intent, key) if route in {"recommend", "generate"} else None
+        if suggestion:
+            calls = [suggestion]
         elif route == "similar":
             calls = [
                 (
@@ -892,21 +1002,47 @@ class AssistantWorkflow:
         errors = list(state.get("errors", []))
         for index, (name, args) in enumerate(calls):
             try:
-                result = self.tools.call(name, args).model_dump(mode="json")
+                lookup = state.get("suggestion_lookup")
+                result = None
+                if lookup is not None and (name, args) == lookup[:2]:
+                    data = lookup[2]["data"]
+                    meta = data["meta"] if name == "recommend_next" else data
+                    # The speculative session may have read a previously active corpus.
+                    if self.tools.active_corpus_version() == meta["corpus_version"]:
+                        result = lookup[2]
+                if result is None:
+                    prepared = (
+                        state.get("candidate_lookup")
+                        if lookup is not None and name == lookup[0]
+                        else None
+                    )
+                    with prepared.activate() if prepared else nullcontext():
+                        result = self.tools.call(name, args).model_dump(mode="json")
             except ToolError as exc:
                 errors.append(f"{name}:{exc.code}")
                 continue
             facts.update(_fact_pool(result, name))
             results[f"{name}:{index}" if name in results else name] = result["data"]
             if name == "recommend_next":
-                for item in result["data"]["data"]["recommendations"]:
+                for row_index, item in enumerate(result["data"]["data"]["recommendations"]):
                     candidate_chords = [*intent.chords, item["chord"]]
                     allowed.add(item["chord"])
+                    fact_ids = list(item["fact_ids"])
+                    if fact_ids and len(intent.chords) >= 2:
+                        for feature, delta in sorted(item["color"].items()):
+                            fact_id = recommendation_color_fact(row_index, feature)
+                            subject = f"Option {row_index + 1} {feature} change ({delta:+.3f})"
+                            facts[fact_id] = {
+                                "tool": "recommend_next",
+                                "source": "color",
+                                "subject": subject,
+                            }
+                            fact_ids.append(fact_id)
                     candidates.append(
                         AssistantCandidate(
                             chords=candidate_chords,
                             score=item["score"],
-                            fact_ids=item["fact_ids"],
+                            fact_ids=fact_ids,
                             explanation=item.get("explanation"),
                             source_tool=name,
                         )
@@ -1015,28 +1151,27 @@ class AssistantWorkflow:
 
     def _valid_claims(
         self,
+        model: StructuredCall,
         prompt: str,
         facts: dict[str, Any],
         tool_results: dict[str, Any],
         accepted: list[Claim],
         dropped: list[str],
+        opening: Claim | None = None,
     ) -> None:
         """Validate each model claim on its own and publish it as soon as it passes.
 
         `accepted` and `dropped` are filled in place, so a caller still has the
         claims already published when the model call fails part-way.
         """
-        assert self.explanation_model is not None
-        stream = getattr(self.explanation_model, "stream", None)
+        stream = getattr(model, "stream", None)
         if stream is None:
-            raw_claims: Iterator[Any] = iter(
-                ExplanationDraft.model_validate(self.explanation_model(prompt)).claims
-            )
+            raw_claims: Iterator[Any] = iter(ExplanationDraft.model_validate(model(prompt)).claims)
         else:
             raw_claims = stream(prompt)
         publish = _stream_writer()
         for index, raw in enumerate(raw_claims):
-            if len(accepted) == 8:
+            if len(accepted) + int(opening is not None) == 8:
                 # ExplanationDraft's limit; extra claims are never shown.
                 dropped.append(f"claim:{index}:limit")
                 continue
@@ -1044,6 +1179,8 @@ class AssistantWorkflow:
                 claim = raw if isinstance(raw, Claim) else Claim.model_validate(raw)
             except ValidationError:
                 dropped.append(f"claim:{index}:schema")
+                continue
+            if opening is not None and claim.text == opening.text:
                 continue
             codes = validate_claims([claim], facts, tool_results)
             if codes:
@@ -1055,10 +1192,9 @@ class AssistantWorkflow:
     def _explain(self, state: AssistantState) -> dict[str, Any]:
         """Validate bounded prose and emit one terminal lifecycle outcome.
 
-        Rates use ``started`` as the denominator; direct clarification bypasses
-        this node. Repair attempts count actual second calls. ``provider_error``
-        follows the existing exception boundary: ValueError/ValidationError stay
-        validation failures, including those raised by a provider adapter.
+        Rates use ``started`` for requests that enter the model path. Repair
+        attempts count second calls. ValueError and ValidationError are
+        validation failures, including when raised by a provider adapter.
         """
         facts = state.get("fact_pool", {})
         error_code: str | None = None
@@ -1070,7 +1206,22 @@ class AssistantWorkflow:
                 "ai_explanation_lifecycle_count", 1, route=route, outcome=outcome, kind=kind
             )
 
+        if state.get("direct_comparison") and route == "compare":
+            claims = comparison_claims(state)
+            if claims:
+                return {"explanation": ExplanationDraft(claims=claims), "fallback": False}
+        if self.explanation_repair_model is not None and route == "recommend":
+            claims = plain_recommendation_claims(state)
+            if claims:
+                return {"explanation": ExplanationDraft(claims=claims), "fallback": False}
+        opening = suggestion_claim(state)
+        if self.explanation_repair_model is not None:
+            claims = plain_generation_claims(state, opening)
+            if claims:
+                return {"explanation": ExplanationDraft(claims=claims), "fallback": False}
         lifecycle("started")
+        if opening is not None:
+            _stream_writer()(("claim", opening))
         fallback_kind = "no_model" if self.explanation_model is None else "no_facts"
         if self.explanation_model is not None and facts:
             context = {
@@ -1095,12 +1246,19 @@ class AssistantWorkflow:
             if prompt_bytes > MAIN_MAX_PROMPT_BYTES:
                 prefix = EXPLANATION_INSTRUCTIONS
                 prompt_bytes = len((prefix + evidence).encode("utf-8"))
+            hint_budget = MAIN_MAX_PROMPT_BYTES - prompt_bytes - REPAIR_HEADROOM_BYTES
+            guidance = ""
+            if self.explanation_repair_model is not None:
+                route_guidance = _DRAFT_ROUTE_GUIDANCE.get(route, "")
+                guidance = f"{_DRAFT_RELATIONSHIP_GUIDANCE} {route_guidance}\n"
+                if len(guidance.encode("utf-8")) > hint_budget:
+                    guidance = ""
             hints = explanation_hints(
                 facts,
                 state.get("tool_results", {}),
-                max_bytes=MAIN_MAX_PROMPT_BYTES - prompt_bytes - REPAIR_HEADROOM_BYTES,
+                max_bytes=hint_budget - len(guidance.encode("utf-8")),
             )
-            prompt = prefix + hints + evidence
+            prompt = prefix + guidance + hints + evidence
             for attempt in range(MAIN_MAX_CALLS):
                 if len(prompt.encode("utf-8")) > MAIN_MAX_PROMPT_BYTES:
                     # Appending a repair cannot make an oversized prompt fit.
@@ -1114,10 +1272,21 @@ class AssistantWorkflow:
                     lifecycle("repair_attempted")
                 accepted: list[Claim] = []
                 dropped: list[str] = []
-                keep = partial(_kept_claims, state, lifecycle, attempt, accepted, dropped)
+                keep = partial(
+                    _kept_claims, state, lifecycle, attempt, accepted, dropped, opening=opening
+                )
                 try:
+                    model = (
+                        self.explanation_repair_model if attempt else None
+                    ) or self.explanation_model
                     self._valid_claims(
-                        prompt, facts, state.get("tool_results", {}), accepted, dropped
+                        model,
+                        prompt,
+                        facts,
+                        state.get("tool_results", {}),
+                        accepted,
+                        dropped,
+                        opening,
                     )
                     if not accepted:
                         raise ClaimValidationError(dropped or ["claims:none_valid"])
@@ -1163,6 +1332,8 @@ class AssistantWorkflow:
                     error_code = f"explanation_model_failed:{type(exc).__name__}"
                     fallback_kind = "provider_error"
                     lifecycle("provider_error")
+                    if not attempt and self.explanation_repair_model is not None:
+                        continue
                     break
         lifecycle("terminal_fallback", fallback_kind)
         count = len(state.get("validated_candidates", []))
@@ -1179,6 +1350,10 @@ class AssistantWorkflow:
         # The analyzer already supplies registered, cited explanations.
         # Preserve that useful answer when generated prose is unavailable.
         deterministic = _relationship_claims(state, facts) if route == "explain" else []
+        if opening is not None:
+            deterministic = [opening]
+        elif self.explanation_repair_model is not None and route in {"recommend", "similar"}:
+            deterministic = _relationship_claims(state, facts, limit=1)
         return {
             "explanation": ExplanationDraft(claims=deterministic) if deterministic else None,
             "fallback_message": message,

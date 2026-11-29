@@ -131,13 +131,33 @@ def test_crossed_source_keeps_exhaustive_assignment():
             )
 
 
-def test_smooth_paths_match_exhaustive_assignment(monkeypatch):
-    progressions = [
-        ["Cmaj7", "Am7", "Dm7", "G7", "Cmaj7"],
-        ["C/E", "Fm/Ab", "G7/B", "C"],
-        ["F#dim7", "Gm", "Ebmaj7", "D7"],
-        ["Csus2", "Dsus4", "G", "C"],
-    ]
-    optimized = [voice_lead(chords) for chords in progressions]
-    monkeypatch.setattr(voice_leading, "_best_assignment", _exhaustive_assignment)
-    assert optimized == [voice_lead(chords) for chords in progressions]
+@pytest.mark.parametrize(
+    ("chords", "expected"),
+    [
+        (
+            ["Cmaj7", "Am7", "Dm7", "G7", "Cmaj7"],
+            [
+                [48, 64, 67, 71],
+                [45, 64, 67, 72],
+                [50, 65, 69, 72],
+                [55, 65, 67, 71],
+                [60, 64, 67, 71],
+            ],
+        ),
+        (
+            ["C/E", "Fm/Ab", "G7/B", "C"],
+            [[40, 55, 64, 72], [44, 56, 65, 72], [47, 55, 65, 71], [48, 55, 64, 72]],
+        ),
+        (
+            ["F#dim7", "Gm", "Ebmaj7", "D7"],
+            [[54, 57, 63, 66], [55, 58, 62, 67], [51, 58, 62, 67], [50, 60, 62, 66]],
+        ),
+        (
+            ["Csus2", "Dsus4", "G", "C"],
+            [[48, 62, 67, 72], [50, 62, 67, 69], [55, 62, 67, 71], [60, 64, 67, 72]],
+        ),
+    ],
+)
+def test_smooth_paths_match_full_transition_search(chords, expected):
+    # Captured from the exhaustive transition-metric path, including tie-breaks.
+    assert voice_lead(chords) == expected
