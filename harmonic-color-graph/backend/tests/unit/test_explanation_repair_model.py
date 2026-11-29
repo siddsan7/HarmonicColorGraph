@@ -1,8 +1,11 @@
 """Preserve grounded answers when a faster explanation draft fails."""
 
+from decimal import Decimal
+
 import pytest
 
 from app.ai.explanation_constraints import repair_advice
+from app.ai.usage import request_cost_bound
 from app.ai.workflow import AssistantWorkflow
 from tests.eval.fixtures import seeded_tools
 
@@ -64,3 +67,17 @@ def test_provenance_repair_guides_the_model_to_an_alternate_wording():
     assert "chord positions or harmonic roles" in advice
     assert "No example facts are available" in advice
     assert "omit any mention of songs" in advice
+
+
+def test_reservation_covers_fast_attempt_at_custom_rates(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    monkeypatch.setenv("HCG_LLM_FAST_MODEL", "claude-haiku-5-5")
+    monkeypatch.setenv("HCG_LLM_MODEL", "claude-sonnet-5-5")
+    monkeypatch.setenv("HCG_LLM_FAST_INPUT_USD_PER_MTOK", "12")
+    monkeypatch.setenv("HCG_LLM_FAST_OUTPUT_USD_PER_MTOK", "60")
+    monkeypatch.setenv("HCG_LLM_INPUT_USD_PER_MTOK", "2")
+    monkeypatch.setenv("HCG_LLM_OUTPUT_USD_PER_MTOK", "10")
+    monkeypatch.setenv("HCG_LLM_FAST_EXPLANATION", "true")
+
+    # One intent call, one fast draft, and one main-model repair.
+    assert request_cost_bound() >= Decimal("2.6664")
