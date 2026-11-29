@@ -7,6 +7,7 @@ import pytest
 
 from app.ai.tools import ToolError
 from app.ai.workflow import AssistantWorkflow, heuristic_intent
+from app.services import recommend as recommendation_service
 from tests.eval.fixtures import seeded_tools
 
 RECOMMEND = "Recommend the next chord after C G Am in C major"
@@ -159,3 +160,22 @@ def test_failed_lookup_scope_closes_before_authoritative_retry(monkeypatch):
     ).run(RECOMMEND)
     assert answer.candidates
     assert events == ["closed", "retried"]
+
+
+def test_model_can_rerank_speculative_features_without_extracting_them_twice(monkeypatch):
+    query = "Recommend a darker next chord after C G Am in C major"
+    guess = heuristic_intent(query)
+    parsed = guess.model_copy(update={"intent_axes": {"darker_brighter": -1.0}, "count": 1})
+    extract = recommendation_service.extract_features_many
+    extractions = []
+
+    def counted(*args, **kwargs):
+        extractions.append(1)
+        return extract(*args, **kwargs)
+
+    monkeypatch.setattr(recommendation_service, "extract_features_many", counted)
+    workflow = AssistantWorkflow(seeded_tools(transition_facts=True), intent_model=lambda _: parsed)
+    events = list(workflow.stream(query))
+    assert extractions == [1]
+    assert len(events[-1][1]["response"]["candidates"]) == 1
+    assert events[-1][1]["parsed_intent"]["intent_axes"] == parsed.intent_axes

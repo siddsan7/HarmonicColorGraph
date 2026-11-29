@@ -52,6 +52,7 @@ from app.ai.usage import (
 from app.ai.validators import ClaimValidationError, validate_claims
 from app.core import telemetry
 from app.core.metrics import emit_metric
+from app.services.recommend import RecommendationLookup
 
 StructuredCall = Callable[[str], Any]
 _KEY = re.compile(r"\bin\s+([A-G](?:#|b)?\s+(?:major|minor))\b", re.IGNORECASE)
@@ -777,13 +778,18 @@ class AssistantWorkflow:
         with ThreadPoolExecutor(max_workers=1) as executor:
             parsed = executor.submit(copy_context().run, self._parse_intent, state)
             name, args = lookup
+            prepared = RecommendationLookup() if name == "recommend_next" else None
             try:
                 scope = self.lookup_scope() if self.lookup_scope else nullcontext(self.tools)
-                with scope as tools:
+                with scope as tools, prepared.activate() if prepared else nullcontext():
                     result = tools.call(name, args).model_dump(mode="json")
             except ToolError:
                 return parsed.result()
-            return {**parsed.result(), "suggestion_lookup": (name, args, result)}
+            return {
+                **parsed.result(),
+                "suggestion_lookup": (name, args, result),
+                "recommendation_lookup": prepared,
+            }
 
     def _parse_intent(self, state: AssistantState) -> dict[str, Any]:
         query = state["raw_user_query"]
@@ -928,7 +934,11 @@ class AssistantWorkflow:
                 if lookup is not None and (name, args) == lookup[:2]:
                     result = lookup[2]
                 else:
-                    result = self.tools.call(name, args).model_dump(mode="json")
+                    prepared = (
+                        state.get("recommendation_lookup") if name == "recommend_next" else None
+                    )
+                    with prepared.activate() if prepared else nullcontext():
+                        result = self.tools.call(name, args).model_dump(mode="json")
             except ToolError as exc:
                 errors.append(f"{name}:{exc.code}")
                 continue
