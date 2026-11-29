@@ -9,8 +9,8 @@ from typing import Any
 from app.ai.validators import _REGISTRY, _example_identities, _symbols
 
 MAX_HINT_BYTES = 2048
-# Eight claims can each report six validator codes; retain repair headroom.
-REPAIR_HEADROOM_BYTES = 4096
+# Eight claims can each report seven validator codes; retain repair headroom.
+REPAIR_HEADROOM_BYTES = 4608
 _REPAIR_ADVICE = {
     "fact_coverage": "Cite exact IDs present in facts; do not invent or shorten IDs.",
     "chord_provenance": "Use only chord symbols present in tool_results, or omit chord names.",

@@ -126,7 +126,8 @@ def _relationship_spans(tool_results: Mapping[str, Any]) -> dict[str, list[list[
     """Map each relationship fact ID to the chord sequences its indices cover.
 
     A fact can appear in several results (compare variants, generated paths),
-    so each occurrence is kept; a claim needs to match only one of them.
+    so each occurrence is kept; a claim needs to match only one of them. Known
+    limit: when two variants share a fact ID, a move from either one passes.
     """
     spans: dict[str, list[list[set[str]]]] = {}
 
@@ -157,7 +158,16 @@ def _relationship_spans(tool_results: Mapping[str, Any]) -> dict[str, list[list[
 
 def _stated_moves(text: str) -> list[tuple[str, str, bool]]:
     """Adjacent chord pairs the text presents as a move; True marks "X and Y"."""
-    matches = list(CHORD_PATTERN.finditer(text))
+    found = list(CHORD_PATTERN.finditer(text))
+    # Like chord_mentions, read a bare "A" as a chord only before a chord word
+    # or another chord; otherwise it is the article ("G to A smoother close").
+    matches = [
+        match
+        for index, match in enumerate(found)
+        if match.group(0) != "A"
+        or re.match(r"\s+(?:chord|major|minor|triad|note)\b", text[match.end() :], re.I)
+        or any(other.start() - match.end() <= 3 for other in found[index + 1 : index + 2])
+    ]
     moves = []
     for first, second in zip(matches, matches[1:], strict=False):
         gap = text[first.end() : second.start()]

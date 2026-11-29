@@ -287,6 +287,11 @@ def test_relationship_claim_must_describe_the_cited_chord_move(text, fact_id, to
             _analysis(["C", "G", "Am"], ("deceptive", 1, 2)),
         ),
         (
+            "Here G to A smoother close is not a stated chord move.",
+            "relationship:authentic:1:2",
+            _analysis(["C", "G", "C"], ("authentic", 1, 2)),
+        ),
+        (
             "The relationship is not in this tool result, so it cannot be checked: F to C.",
             "relationship:authentic:5:6",
             _analysis(["C", "G", "Am"], ("deceptive", 1, 2)),

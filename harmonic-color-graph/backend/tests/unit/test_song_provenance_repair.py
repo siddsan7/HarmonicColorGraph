@@ -53,6 +53,7 @@ def test_full_rule_diagnostics_and_near_limit_identity_map_fit_repair_headroom()
         "objective_emotion",
         "song_provenance",
         "theory_registry",
+        "relationship_span",
     )
     codes = tuple(f"claim:{index}:{rule}" for index in range(8) for rule in rules)
     facts = {"example:limit": {"subject": "x" * 1900}}
