@@ -9,6 +9,8 @@ from typing import Any
 from app.ai.validators import _REGISTRY, _example_identities, _symbols
 
 MAX_HINT_BYTES = 2048
+# Fact IDs and song identities are useful but optional; they fit in this extra budget.
+MAX_EXTRA_HINT_BYTES = 4096
 # Eight claims can each report seven validator codes; retain repair headroom.
 REPAIR_HEADROOM_BYTES = 4608
 _REPAIR_ADVICE = {
@@ -79,7 +81,38 @@ def explanation_hints(facts: Mapping[str, Any], tool_results: Mapping[str, Any])
         + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         + " Symbol availability alone is not claim support; cite facts that support each claim.\n"
     )
-    return hint if len(hint.encode("utf-8")) <= MAX_HINT_BYTES else ""
+    if len(hint.encode("utf-8")) > MAX_HINT_BYTES:
+        return ""
+    # Optional extras have their own budget so they never displace the symbol list.
+    for extra in (_citable_fact_ids(facts), _song_identities(facts, tool_results)):
+        if len((hint + extra).encode("utf-8")) <= MAX_HINT_BYTES + MAX_EXTRA_HINT_BYTES:
+            hint += extra
+    return hint
+
+
+def _citable_fact_ids(facts: Mapping[str, Any]) -> str:
+    """List exact fact IDs so citations are copied rather than reconstructed.
+
+    The validator rejects citing a relationship fact outside the registry, so
+    those IDs are left out rather than offered.
+    """
+    citable = [
+        fact_id
+        for fact_id in sorted(facts)
+        if not fact_id.startswith("relationship:") or fact_id.split(":", 2)[1] in _REGISTRY
+    ]
+    return (
+        "Citable fact_ids (copy exactly): "
+        + json.dumps(citable, ensure_ascii=False, separators=(",", ":"))
+        + "\n"
+    )
+
+
+def _song_identities(facts: Mapping[str, Any], tool_results: Mapping[str, Any]) -> str:
+    """Name the only song identities a claim may use, before the first draft."""
+    if not any(fact_id.startswith("example:") for fact_id in facts):
+        return "No example facts are present: do not name songs, artists or titles.\n"
+    return song_reference_hints(facts, tool_results) + "\n"
 
 
 def repair_advice(
