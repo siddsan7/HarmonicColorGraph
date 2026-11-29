@@ -1038,11 +1038,15 @@ class AssistantWorkflow:
                 "Each claim.text must be at most 500 characters; fact_ids must be a "
                 "nonempty list of exact fact IDs. Return an object with a claims list. "
                 "Every claim must cite fact_ids from facts; do not return uncited prose. "
-                "Use tool_results as evidence; use only chord and figure symbols present there. "
+                "Copy chord and figure symbols exactly from tool_results, including accidentals "
+                "and suffixes. Avoid spelling out their note names or the requested key. "
+                "Use chord positions or harmonic roles when exact symbols are unnecessary. "
                 "Do not assert emotions as objective fact or name a song without an example: fact. "
                 "An example fact authorizes only its supplied identity; do not infer a song title "
                 "or artist from an opaque ID. Prefer describing the chord progression. "
-                "If naming a theory relationship, provide its registry ID in theory_labels. "
+                "When a cited relationship fact supports a theory relationship, use its exact "
+                "registered name and put its registry ID in theory_labels. Otherwise describe "
+                "the observed movement or measured feature and leave theory_labels empty. "
                 f"Context: {json.dumps(context, ensure_ascii=False, separators=(',', ':'))}"
             )
             hints = explanation_hints(facts, state.get("tool_results", {}))
@@ -1102,8 +1106,8 @@ class AssistantWorkflow:
                     if attempt + 1 < MAIN_MAX_CALLS:
                         prompt += (
                             f"\nRepair attempt {attempt + 1}: {repair_detail}. "
-                            "Return one short claim. Use only listed facts, symbols, "
-                            f"and registered theory labels. {advice}"
+                            "Return one short claim about an observed musical feature. "
+                            f"Cite an eligible exact fact ID. {advice}"
                         )
                 except Exception as exc:
                     if accepted:

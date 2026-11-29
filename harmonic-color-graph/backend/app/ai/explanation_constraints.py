@@ -7,16 +7,21 @@ from collections.abc import Mapping
 from typing import Any
 
 from app.ai.validators import _REGISTRY, _example_identities, _symbols
+from app.theory.relationships_v2 import RULES
 
 MAX_HINT_BYTES = 2048
 # Fact IDs and song identities are useful but optional; they fit in this extra budget.
 MAX_EXTRA_HINT_BYTES = 4096
 # Eight claims can each report seven validator codes; retain repair headroom.
 REPAIR_HEADROOM_BYTES = 4608
+_RELATIONSHIP_NAMES = {rule.id: rule.name for rule in RULES}
 _REPAIR_ADVICE = {
     "fact_coverage": "Cite exact IDs present in facts; do not invent or shorten IDs.",
-    "chord_provenance": "Use only chord symbols present in tool_results, or omit chord names.",
-    "figure_provenance": "Use only figures present in tool_results, or omit figure names.",
+    "chord_provenance": (
+        "Omit chord symbols, note names and key names. Describe a supported feature using "
+        "chord positions or harmonic roles."
+    ),
+    "figure_provenance": "Omit figure names and describe the measured musical behavior.",
     "objective_emotion": "Describe measured features; do not assert an emotion as objective fact.",
     "song_provenance": (
         "Omit song, artist and title names unless the exact identity is authorized by "
@@ -24,7 +29,9 @@ _REPAIR_ADVICE = {
         "or artist. Describe the chord progression instead when that identity is absent."
     ),
     "theory_registry": (
-        "Use only registered theory IDs supported by relationship facts, or omit theory labels."
+        "Copy the exact registered relationship name and ID if a cited relationship fact "
+        "supports it. Otherwise use an eligible fact to describe the observed behavior in "
+        "plain language, omit theory names and IDs, and set theory_labels to []."
     ),
     "relationship_span": (
         "A relationship fact ID ends with the chord indices it covers. When a claim names a "
@@ -83,8 +90,20 @@ def explanation_hints(facts: Mapping[str, Any], tool_results: Mapping[str, Any])
     )
     if len(hint.encode("utf-8")) > MAX_HINT_BYTES:
         return ""
+    names = {label: _RELATIONSHIP_NAMES[label] for label in sorted(labels)}
+    relationship_hint = (
+        "Evidenced relationship names by registry ID: "
+        + json.dumps(names, ensure_ascii=False, separators=(",", ":"))
+        + "\n"
+        if names
+        else ""
+    )
     # Optional extras have their own budget so they never displace the symbol list.
-    for extra in (_citable_fact_ids(facts), _song_identities(facts, tool_results)):
+    for extra in (
+        relationship_hint,
+        _citable_fact_ids(facts),
+        _song_identities(facts, tool_results),
+    ):
         if len((hint + extra).encode("utf-8")) <= MAX_HINT_BYTES + MAX_EXTRA_HINT_BYTES:
             hint += extra
     return hint

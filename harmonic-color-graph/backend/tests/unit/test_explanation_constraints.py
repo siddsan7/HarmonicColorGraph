@@ -63,8 +63,8 @@ def test_hint_does_not_turn_fitting_prompt_into_fallback(monkeypatch):
     ("text", "ids", "labels", "rule", "advice"),
     [
         ("The transition is supported.", ["invented"], [], "fact_coverage", "exact IDs"),
-        ("Add F#7.", ["relationship:deceptive:1:2"], [], "chord_provenance", "omit chord"),
-        ("Use vi.", ["relationship:deceptive:1:2"], [], "figure_provenance", "omit figure"),
+        ("Add F#7.", ["relationship:deceptive:1:2"], [], "chord_provenance", "Omit chord symbols"),
+        ("Use vi.", ["relationship:deceptive:1:2"], [], "figure_provenance", "Omit figure names"),
         (
             "This chord is objectively sad.",
             ["relationship:deceptive:1:2"],
@@ -153,3 +153,64 @@ def test_hints_list_citable_facts_and_song_identities_within_extra_budget():
     many = {**FACTS, **{f"transition:{index}": {} for index in range(2000)}}
     big = explanation_hints(many, TOOLS)
     assert big.startswith("Validation hints") and "Citable fact_ids" not in big
+
+
+@pytest.mark.parametrize(
+    ("query", "fact_id", "label", "name", "bad_text", "good_text", "rule", "instruction"),
+    [
+        (
+            "Make a four-chord sequence in E minor.",
+            "relationship:stepwise_bass:0:1",
+            "stepwise_bass",
+            "stepwise bass motion",
+            "The first option in E minor has stepwise bass motion.",
+            "The bass moves by step between the first two chords of the first option.",
+            "chord_provenance",
+            "Omit chord symbols, note names and key names",
+        ),
+        (
+            "Why does Dm G C in C major resolve?",
+            "relationship:authentic:1:2",
+            "authentic",
+            "authentic cadence",
+            "The last move is a perfect authentic cadence.",
+            "The last move is an authentic cadence.",
+            "theory_registry",
+            "Copy the exact registered relationship name and ID",
+        ),
+    ],
+)
+def test_seeded_workflow_repairs_chord_and_theory_wording(
+    query, fact_id, label, name, bad_text, good_text, rule, instruction
+):
+    from tests.eval.fixtures import seeded_tools
+
+    prompts = []
+
+    def model(prompt):
+        prompts.append(prompt)
+        return {
+            "claims": [
+                {
+                    "text": bad_text if len(prompts) == 1 else good_text,
+                    "fact_ids": [fact_id],
+                    "theory_labels": [label],
+                }
+            ]
+        }
+
+    answer = AssistantWorkflow(seeded_tools(), explanation_model=model).run(query)
+    assert not answer.fallback
+    assert len(prompts) == 2
+    assert "Copy chord and figure symbols exactly" in prompts[0]
+    assert "Use chord positions or harmonic roles" in prompts[0]
+    mapping = next(
+        json.loads(line.split(": ", 1)[1])
+        for line in prompts[0].splitlines()
+        if line.startswith("Evidenced relationship names by registry ID: ")
+    )
+    assert mapping[label] == name
+    assert rule in prompts[1]
+    assert instruction in prompts[1]
+    assert bad_text not in prompts[1]
+    assert [(claim.text, claim.theory_labels) for claim in answer.claims] == [(good_text, [label])]
