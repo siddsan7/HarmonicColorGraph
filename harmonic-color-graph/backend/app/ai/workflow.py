@@ -347,6 +347,12 @@ def _fact_pool(result: dict[str, Any], name: str) -> dict[str, dict[str, Any]]:
     return pool
 
 
+def _passing_claims(claims: list[Claim], violations: list[str]) -> list[Claim]:
+    """Return claims with no validator code; codes are prefixed ``claim:<index>:``."""
+    rejected = {int(code.split(":", 2)[1]) for code in violations}
+    return [claim for index, claim in enumerate(claims) if index not in rejected]
+
+
 class AssistantWorkflow:
     """Compile once per tool scope; models and tools are injectable for evaluation."""
 
@@ -882,7 +888,28 @@ class AssistantWorkflow:
                     lifecycle("repair_attempted")
                 try:
                     draft = ExplanationDraft.model_validate(self.explanation_model(prompt))
-                    validate_draft(draft, facts, state.get("tool_results", {}))
+                    tool_results = state.get("tool_results", {})
+                    violations = validate_claims(draft.claims, facts, tool_results)
+                    if violations:
+                        kept = _passing_claims(draft.claims, violations)
+                        if not kept:
+                            raise ClaimValidationError(violations)
+                        # Keep the claims that passed; each rule is per claim, and
+                        # the survivors are validated again before release.
+                        partial = ExplanationDraft(claims=kept)
+                        validate_draft(partial, facts, tool_results)
+                        emit_metric(
+                            "ai_partial_claims_dropped_count", len(draft.claims) - len(kept)
+                        )
+                        lifecycle("partial_accepted")
+                        return {
+                            "explanation": partial,
+                            "fallback": False,
+                            "errors": [
+                                *state.get("errors", []),
+                                "explanation_partial:" + ",".join(violations),
+                            ],
+                        }
                     lifecycle("repair_succeeded" if attempt else "first_pass_valid")
                     return {"explanation": draft, "fallback": False}
                 except (ValueError, ValidationError) as exc:

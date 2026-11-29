@@ -3,6 +3,7 @@
 import pytest
 
 from app.ai.state import AssistantResponse, ParsedIntent
+from app.ai.validators import validate_claims
 from app.ai.workflow import AssistantWorkflow, heuristic_intent
 from tests.unit.test_mcp_server import _tools
 
@@ -824,3 +825,41 @@ def test_new_model_request_payloads_build_offline(monkeypatch):
     payload = sonnet._get_request_payload("prompt")
     assert "fallbacks" not in payload and "betas" not in payload
     assert payload.get("temperature") in (None, 1)
+
+
+def test_partial_answer_keeps_valid_claims_and_drops_invented_chord():
+    calls = 0
+
+    def explain(_prompt):
+        nonlocal calls
+        calls += 1
+        return {
+            "claims": [
+                {
+                    "text": "Add F#7 for a dramatic turn.",
+                    "fact_ids": ["relationship:deceptive:1:2"],
+                },
+                {
+                    "text": "The progression moves from G to Am.",
+                    "fact_ids": ["relationship:deceptive:1:2"],
+                },
+            ]
+        }
+
+    workflow = AssistantWorkflow(
+        _tools(),
+        intent_model=lambda _: ParsedIntent(
+            task_type="recommend", chords=["C", "G", "Am"], key="C major"
+        ),
+        explanation_model=explain,
+    )
+    result = workflow.run("Recommend")
+    assert calls == 1
+    assert not result.fallback
+    assert [claim.text for claim in result.claims] == ["The progression moves from G to Am."]
+    assert "F#7" not in result.message
+    assert not validate_claims(result.claims, result.facts, result.tool_results)
+    assert any(
+        code.startswith("explanation_partial:") and "claim:0:chord_provenance" in code
+        for code in result.errors
+    )
