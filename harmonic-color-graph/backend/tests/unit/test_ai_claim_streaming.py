@@ -185,3 +185,28 @@ def test_provider_stream_cut_at_token_limit_reports_output_limit(monkeypatch):
     with pytest.raises(StructuredOutputError, match="^output_limit$"):
         list(stream)
     assert meter.tokens_out == 10
+
+
+def test_partly_invalid_explain_draft_keeps_registered_relationship_claims():
+    import json
+
+    class FromPrompt(StreamingModel):
+        def stream(self, prompt):
+            self.calls += 1
+            facts = json.loads(prompt.split("Context: ", 1)[1])["facts"]
+            relationship = next(fact for fact in facts if fact.startswith("relationship:"))
+            yield {"text": "The progression ends on C.", "fact_ids": [relationship]}
+            yield INVENTED_CHORD
+
+    workflow = AssistantWorkflow(
+        _tools(),
+        intent_model=lambda _: ParsedIntent(task_type="explain", chords=["G", "C"], key="C major"),
+        explanation_model=FromPrompt(),
+    )
+    events = list(workflow.stream("Explain G C in C major"))
+    final = events[-1][1]["response"]
+    streamed = [payload["text"] for kind, payload in events if kind == "claim"]
+    assert streamed == [claim["text"] for claim in final["claims"]]
+    assert final["claims"][0]["text"] == "The progression ends on C."
+    assert any(claim["theory_labels"] for claim in final["claims"][1:])
+    assert not final["fallback"]

@@ -421,6 +421,31 @@ def _kept_claims(
     return update
 
 
+def _relationship_claims(
+    state: AssistantState,
+    facts: dict[str, Any],
+    *,
+    skip: set[str] | frozenset[str] = frozenset(),
+    limit: int = 8,
+) -> list[Claim]:
+    """Validated claims from the analyzer's registered relationships."""
+    claims: list[Claim] = []
+    analysis = (state.get("analysis") or {}).get("data", {})
+    for relationship in analysis.get("relationships", []):
+        if len(claims) >= limit:
+            break
+        if relationship["id"] in skip:
+            continue
+        claim = Claim(
+            text=relationship["short_explanation"],
+            fact_ids=relationship["fact_ids"],
+            theory_labels=[relationship["id"]],
+        )
+        if not validate_claims([claim], facts, state.get("tool_results", {})):
+            claims.append(claim)
+    return claims
+
+
 def _stream_writer() -> Callable[[Any], None]:
     """LangGraph's custom stream writer; a no-op outside a streamed graph run."""
     try:
@@ -1047,6 +1072,14 @@ class AssistantWorkflow:
                     )
                     if not accepted:
                         raise ClaimValidationError(dropped or ["claims:none_valid"])
+                    if dropped and route == "explain":
+                        # A partly invalid draft used to end in the analyzer's
+                        # registered claims; keep them for relationships the
+                        # surviving model claims do not already name.
+                        named = {label for claim in accepted for label in claim.theory_labels}
+                        accepted.extend(
+                            _relationship_claims(state, facts, skip=named, limit=8 - len(accepted))
+                        )
                     return keep()
                 except (ValueError, ValidationError) as exc:
                     if accepted:
@@ -1091,21 +1124,9 @@ class AssistantWorkflow:
             else "Provide a chord progression so I can give a grounded explanation.",
             "clarify": "Please provide a valid chord progression or a clearer request.",
         }[route]
-        deterministic = []
-        if route == "explain":
-            # The analyzer already supplies registered, cited explanations.
-            # Preserve that useful answer when generated prose is unavailable.
-            analysis = (state.get("analysis") or {}).get("data", {})
-            for relationship in analysis.get("relationships", []):
-                claim = Claim(
-                    text=relationship["short_explanation"],
-                    fact_ids=relationship["fact_ids"],
-                    theory_labels=[relationship["id"]],
-                )
-                if not validate_claims([claim], facts, state.get("tool_results", {})):
-                    deterministic.append(claim)
-                if len(deterministic) == 8:
-                    break
+        # The analyzer already supplies registered, cited explanations.
+        # Preserve that useful answer when generated prose is unavailable.
+        deterministic = _relationship_claims(state, facts) if route == "explain" else []
         return {
             "explanation": ExplanationDraft(claims=deterministic) if deterministic else None,
             "fallback_message": message,

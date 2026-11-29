@@ -113,6 +113,20 @@ reached the server p50 1.51 s / p95 3.56 s after the explanation call
 started. Suggestions did not change by design; their p95 moved with the
 run-to-run noise in the intent call.
 
+Quality (F76, 40 cases, seeded tools, one run each): the first streaming run
+failed `required_tags` (0.95) on explain-03 and explain-07. Their surviving
+model claims lacked the cadence label, where the old all-or-nothing path would
+have repaired and then fallen back to the analyzer's registered relationship
+claims. Now, in the explain route, a partly invalid draft keeps its valid
+model claims and appends the analyzer's validated relationship claims for
+relationships those claims do not name. The re-run passed with every metric
+equal to `main` (intent match 0.83 in both; all others 1.00), 75 validated
+claims instead of 57, and 3 fallbacks instead of 13 (2 are by-design
+clarifications). Reports: [`main`](assistant-latency-2026-11-29/f76/main.md),
+[`claim streaming`](assistant-latency-2026-11-29/f76/claim-streaming.md). The
+latency run above predates this rule, which only adds already-validated
+claims after the model's in the explain route.
+
 In the real app behind the Next.js proxy, claims rendered one by one before
 the final answer (for one recommend query: suggestions at 2.2 s, claims at
 7.9, 8.6 and 9.4 s, final at 9.4 s), so the proxy does not buffer the stream.
