@@ -8,8 +8,10 @@ from typing import Any, Literal, TypedDict
 from pydantic import Field, field_validator, model_validator
 
 from app.ai.schemas import Chord
+from app.recommend.generate import GenerationLookup
 from app.recommend.scorer import INTENT_AXES
 from app.schemas.harmony import StrictModel
+from app.services.recommend import RecommendationLookup
 
 Route = Literal["recommend", "explain", "generate", "similar", "compare", "clarify"]
 INTENT_AXIS_GUIDE = (
@@ -118,6 +120,9 @@ class AssistantResponse(StrictModel):
 class AssistantState(TypedDict, total=False):
     raw_user_query: str
     parsed_intent: ParsedIntent
+    direct_comparison: bool
+    candidate_lookup: RecommendationLookup | GenerationLookup
+    suggestion_lookup: tuple[str, dict[str, Any], dict[str, Any]]
     input_chords: list[str]
     analysis: dict[str, Any] | None
     route: Route

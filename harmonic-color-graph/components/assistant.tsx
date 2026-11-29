@@ -9,7 +9,7 @@ import { PageHeader, SketchChip } from "@/components/studio-primitives"
 import { ArrowUp, Check, LoaderCircle } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
-import { AssistantQueryError, queryAssistant, type CandidatePreview, type AssistantResponse, type AssistantStep } from "@/lib/api/assistant"
+import { AssistantQueryError, queryAssistant, type AssistantClaim, type CandidatePreview, type AssistantResponse, type AssistantStep } from "@/lib/api/assistant"
 
 const examples = [
   "What chord could follow C – Am – F in C major?",
@@ -42,6 +42,7 @@ export function Assistant() {
   const [steps, setSteps] = useState<AssistantStep[]>([])
   const [preview, setPreview] = useState<CandidatePreview | null>(null)
   const [partial, setPartial] = useState("")
+  const [claims, setClaims] = useState<AssistantClaim[]>([])
   const [result, setResult] = useState<AssistantResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [limited, setLimited] = useState(false)
@@ -61,6 +62,7 @@ export function Assistant() {
     setBusy(true)
     setSteps([])
     setPartial("")
+    setClaims([])
     setError(null)
     setLimited(false)
     try {
@@ -71,6 +73,11 @@ export function Assistant() {
           const index = previous.findIndex((step) => step.node === event.value.node)
           if (index < 0) return [...previous, event.value]
           return previous.map((step, position) => position === index ? event.value : step)
+        })
+        if (event.kind === "claim") setClaims((previous) => {
+          const next = [...previous]
+          next[event.value.index] = event.value.claim
+          return next
         })
         if (event.kind === "partial") setPartial(event.value)
         if (event.kind === "final") { setPreview(null); setResult(event.value); setSubmittedContext(shared); setResultRevision((value) => value + 1) }
@@ -112,7 +119,10 @@ export function Assistant() {
           {step.status === "completed" ? <Check className="size-4 text-[var(--accent-primary)]" aria-hidden="true" /> : <LoaderCircle className="size-4 animate-spin text-[var(--accent-warm)]" aria-hidden="true" />}
           {nodeNames[step.node] || step.node.replaceAll("_", " ")}
         </li>)}</ol>
-        {busy && partial && <p className="mt-4 border-t border-[var(--border-default)] pt-3 text-sm text-[var(--text-secondary)]" aria-live="polite">{partial}</p>}
+        {busy && claims.length > 0 && <ol className="mt-4 space-y-2 border-t border-[var(--border-default)] pt-3 text-sm text-[var(--text-secondary)]" aria-label="Explanation so far" aria-live="polite">
+          {claims.map((claim, index) => claim && <li key={index}>{claim.text}</li>)}
+        </ol>}
+        {busy && !claims.length && partial && <p className="mt-4 border-t border-[var(--border-default)] pt-3 text-sm text-[var(--text-secondary)]" aria-live="polite">{partial}</p>}
       </section>}
       {busy && preview && <section className="mt-6 rounded-xl border border-[var(--border-default)] p-5" aria-label="Candidate preview" aria-live="polite">
         <h2 className="font-semibold">Candidates ready</h2>

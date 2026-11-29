@@ -349,6 +349,12 @@ class HarmonicTools:
     def from_session(cls, session: Session) -> HarmonicTools:
         return cls(ToolServices.from_session(session))
 
+    def active_corpus_version(self) -> str | None:
+        try:
+            return self.services.recommendations.predictor.store.active_version()
+        except SQLAlchemyError as exc:
+            raise ToolError("database_unavailable", "The corpus database is unavailable") from exc
+
     def call(self, name: str, payload: dict[str, Any]) -> ToolResult[Any]:
         if name not in TOOL_MODELS:
             raise ToolError("unknown_tool", f"Unknown harmonic tool: {name}")
