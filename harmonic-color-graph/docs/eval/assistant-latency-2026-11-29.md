@@ -144,6 +144,9 @@ by other API routes. Not measured here and still possible in production:
 `NullPool` opens a new Supabase connection per session (preflight and stream
 each use one), and the audit write before the `final` event.
 
+Measured on December 2–3 against production and in a browser: see
+[assistant-latency-production-2026-12-02.md](assistant-latency-production-2026-12-02.md).
+
 ## Back-to-back prompt caching comparison
 
 PR 91 (`7dac236`) ran first, followed by prompt caching (`9d4a4d8`).

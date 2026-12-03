@@ -16,11 +16,17 @@ start-up; warm samples reuse one process after one unrecorded warm-up request.
 Without ANTHROPIC_API_KEY the workflow uses its deterministic fallback, which
 is free and useful for checking the harness itself, not for model latency.
 Seeded tools are in memory, so tool and DB time is lower than in production.
+
+`--base-url https://… --cold 0` skips the local server and sends the same
+inputs to a deployed API (client timings only; read its audit log for cost
+and server timings). Deployed rate limits and budgets apply, and the run
+stops at the first non-200. Use `--input-offset` to continue a split run.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -310,15 +316,24 @@ def _fmt(value: float | None) -> str:
 
 
 def render_markdown(report: dict[str, Any]) -> str:
+    base_url = report.get("base_url")
+    if base_url:
+        data = f"Data: deployed API at {base_url}; no server timings."
+        cost = f"Charged against the cap: ${report['cost_usd']} (estimate, cap "
+        cost += f"${report['max_cost_usd']}); read the deployed audit log for metered cost."
+    else:
+        data = "Data: seeded F76 fixture, local SQLite, uvicorn on 127.0.0.1."
+        cost = f"Metered model cost: ${report['cost_usd']} (cap ${report['max_cost_usd']}). "
+        cost += f"Cold idle before first query: {report['cold_idle_s']} s."
     lines = [
         f"# Assistant latency - {report['ran_at']}",
         "",
-        f"Label: `{report['label']}`. Mode: {report['mode']}. Models: "
-        f"{report['models']}. Data: seeded F76 fixture, local SQLite, uvicorn on 127.0.0.1.",
-        f"Metered model cost: ${report['cost_usd']} (cap ${report['max_cost_usd']}). "
-        f"Cold idle before first query: {report['cold_idle_s']} s.",
+        f"Label: `{report['label']}`. Mode: {report['mode']}. Models: {report['models']}. {data}",
+        cost,
         "",
     ]
+    if report.get("stopped_for_status"):
+        lines += [f"Stopped at HTTP {report['stopped_for_status']}.", ""]
     for phase in ("warm", "cold"):
         summary = report[phase]["summary"]
         lines += [
@@ -376,12 +391,25 @@ def run(
     label: str,
     inputs: list[str],
     cold_idle_s: float = 0,
+    base_url: str | None = None,
+    input_offset: int = 0,
+    warmup: bool = True,
+    remote_cost_usd: Decimal = Decimal("0.05"),
 ) -> dict[str, Any]:
+    """Run cold then warm samples; with `base_url`, only query that API.
+
+    A remote API exposes no per-request timings or usage, so each remote
+    request is charged `remote_cost_usd` against the cap; read the deployed
+    audit log for the metered cost. Remote runs stop at the first non-200.
+    """
     if max_cost_usd <= 0:
         raise ValueError("Cost cap must be positive")
+    if base_url and cold:
+        raise ValueError("Cold samples start local processes; use --cold 0 with --base-url")
     spent = Decimal(0)
     worst = Decimal("0.05")
     stopped_for_cost = False
+    stopped_for_status: int | None = None
 
     def affordable() -> bool:
         # Next request may cost up to twice the most expensive one seen so far.
@@ -389,7 +417,7 @@ def run(
 
     def account(record: dict[str, Any] | None) -> None:
         nonlocal spent, worst
-        cost = _cost(record)
+        cost = remote_cost_usd if base_url else _cost(record)
         if record and record.get("unknown_usage_calls"):
             cost = max(cost, Decimal("0.25"))
         spent += cost
@@ -418,35 +446,59 @@ def run(
                 server.stop()
 
     warm_rows: list[dict[str, Any]] = []
-    with tempfile.TemporaryDirectory(prefix="hcg-latency-") as workdir:
-        server = Server(Path(workdir))
-        client = httpx.Client()
-        try:
-            if affordable():
-                warmup = query(client, server.url, inputs[-1])
-                account(server.server_records().get(warmup["query_id"]))
-            for index in range(requests):
-                if not affordable():
-                    stopped_for_cost = True
-                    break
-                row = query(client, server.url, inputs[index % len(inputs)])
-                record = server.server_records().get(row["query_id"])
-                account(record)
-                warm_rows.append({"input_index": index % len(inputs), **_join(row, record)})
-        finally:
-            client.close()
-            server.stop()
+    warmup_row: dict[str, Any] | None = None
+    with contextlib.ExitStack() as stack:
+        server: Server | None = None
+        if base_url:
+            url = base_url.rstrip("/")
+        else:
+            workdir = stack.enter_context(tempfile.TemporaryDirectory(prefix="hcg-latency-"))
+            server = Server(Path(workdir))
+            stack.callback(server.stop)
+            url = server.url
+        client = stack.enter_context(httpx.Client())
 
-    live = bool(os.getenv("ANTHROPIC_API_KEY"))
+        def record_for(row: dict[str, Any]) -> dict[str, Any] | None:
+            return server.server_records().get(row["query_id"]) if server else None
+
+        if warmup and affordable():
+            warmup_row = query(client, url, inputs[-1])
+            account(record_for(warmup_row))
+            if base_url and warmup_row["status"] != 200:
+                stopped_for_status = warmup_row["status"]
+        for index in range(input_offset, input_offset + requests):
+            if stopped_for_status is not None:
+                break
+            if not affordable():
+                stopped_for_cost = True
+                break
+            row = query(client, url, inputs[index % len(inputs)])
+            if base_url and row["status"] != 200:
+                # A 429 is not latency; it is the deployed rate limit or budget.
+                stopped_for_status = row["status"]
+                break
+            record = record_for(row)
+            account(record)
+            warm_rows.append({"input_index": index % len(inputs), **_join(row, record)})
+
+    if base_url:
+        mode, models = "remote", "as deployed"
+    elif os.getenv("ANTHROPIC_API_KEY"):
+        mode, models = "live", evaluation_models()
+    else:
+        mode, models = "offline", "none (deterministic fallback)"
     return {
         "ran_at": datetime.now(UTC).isoformat(),
         "label": label,
-        "mode": "live" if live else "offline",
-        "models": evaluation_models() if live else "none (deterministic fallback)",
+        "mode": mode,
+        "models": models,
+        "base_url": base_url,
         "max_cost_usd": str(max_cost_usd),
         "cost_usd": str(spent),
         "cold_idle_s": cold_idle_s,
         "stopped_for_cost": stopped_for_cost,
+        "stopped_for_status": stopped_for_status,
+        "warmup": warmup_row,
         "cold": {
             "startup_ms": startup_ms,
             "app_import_ms": import_ms,
@@ -471,6 +523,24 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--label", default="local")
     parser.add_argument("--corpus", type=Path, default=CORPUS)
     parser.add_argument("--output-dir", type=Path, default=Path(".agent-logs/latency"))
+    parser.add_argument(
+        "--base-url",
+        help="Query this deployed API instead of starting a local server (needs --cold 0)",
+    )
+    parser.add_argument(
+        "--input-offset",
+        type=int,
+        default=0,
+        help="Start the benchmark input cycle here, to continue a run split by rate limits",
+    )
+    parser.add_argument("--no-warmup", action="store_true", help="Skip the warm-up request")
+    parser.add_argument(
+        "--remote-cost-usd",
+        type=Decimal,
+        default=Decimal("0.05"),
+        help="Cost charged against the cap per remote request, which reports no usage "
+        "(production measured up to $0.034 with Sonnet explanations)",
+    )
     args = parser.parse_args(argv)
     inputs = [case["input"] for case in load_cases(args.corpus)]
     report = run(
@@ -480,6 +550,10 @@ def main(argv: list[str] | None = None) -> None:
         label=args.label,
         inputs=inputs,
         cold_idle_s=args.cold_idle_s,
+        base_url=args.base_url,
+        input_offset=args.input_offset,
+        warmup=not args.no_warmup,
+        remote_cost_usd=args.remote_cost_usd,
     )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     stem = f"latency-{args.label}"
