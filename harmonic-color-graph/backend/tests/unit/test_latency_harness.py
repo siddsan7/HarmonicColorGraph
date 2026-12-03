@@ -1,6 +1,73 @@
-"""Pure parts of the assistant latency harness: percentiles and target summaries."""
+"""Pure parts of the assistant latency harness: percentiles, summaries, remote mode."""
 
-from tests.eval.latency import percentile, summarize
+from decimal import Decimal
+
+import pytest
+
+from tests.eval import latency
+from tests.eval.latency import percentile, render_markdown, run, summarize
+
+
+def _fake_query(statuses: list[int], seen: list[tuple[str, str]]):
+    def query(client, url, text):
+        seen.append((url, text))
+        status = statuses.pop(0)
+        row = {"status": status, "query_id": f"q{len(seen)}", "first_byte_ms": 50.0}
+        if status == 200:
+            row.update({"final_ms": 900.0, "route": "explain", "fallback": False, "claims": 1})
+        return row
+
+    return query
+
+
+def test_remote_mode_queries_the_given_url_without_a_local_server(monkeypatch):
+    seen: list[tuple[str, str]] = []
+    monkeypatch.setattr(latency, "query", _fake_query([200, 200, 200], seen))
+    monkeypatch.setattr(latency, "Server", None)  # any local start-up would fail
+    report = run(
+        requests=2,
+        cold=0,
+        max_cost_usd=Decimal("1"),
+        label="remote",
+        inputs=["a", "b", "c"],
+        base_url="https://api.example.test/",
+        input_offset=2,
+    )
+    assert {url for url, _ in seen} == {"https://api.example.test"}
+    # Warm-up uses the last input; measured requests start at the offset and wrap.
+    assert [text for _, text in seen] == ["c", "c", "a"]
+    assert [row["input_index"] for row in report["warm"]["rows"]] == [2, 0]
+    assert report["warmup"]["status"] == 200
+    assert report["mode"] == "remote"
+    assert report["cost_usd"] == "0.15"
+    assert "deployed API at https://api.example.test/" in render_markdown(report)
+
+
+def test_remote_mode_stops_at_a_rate_limit_and_rejects_cold_samples(monkeypatch):
+    seen: list[tuple[str, str]] = []
+    monkeypatch.setattr(latency, "query", _fake_query([200, 429, 200], seen))
+    report = run(
+        requests=3,
+        cold=0,
+        max_cost_usd=Decimal("1"),
+        label="remote",
+        inputs=["a", "b"],
+        base_url="https://api.example.test",
+        warmup=False,
+    )
+    assert len(seen) == 2
+    assert report["stopped_for_status"] == 429
+    assert report["warm"]["summary"]["completed"] == 1
+    assert "Stopped at HTTP 429." in render_markdown(report)
+    with pytest.raises(ValueError, match="--cold 0"):
+        run(
+            requests=1,
+            cold=1,
+            max_cost_usd=Decimal("1"),
+            label="remote",
+            inputs=["a"],
+            base_url="https://api.example.test",
+        )
 
 
 def test_nearest_rank_percentiles():
